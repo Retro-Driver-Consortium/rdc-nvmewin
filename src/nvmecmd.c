@@ -34,6 +34,21 @@ VOID NvmeWriteReg64(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Offset, IN ULONGLON
 }
 
 //
+// Time spent stalling in timer-driven setup counts against the drop window.
+static BOOLEAN NvmeSetupStall(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Usec)
+{
+    if (DevExt->HpSettingUp) {
+        if (DevExt->HpSetupUsec < Usec) {
+            DevExt->HpSetupUsec = 0;
+            return FALSE;
+        }
+        DevExt->HpSetupUsec -= Usec;
+    }
+    ScsiPortStallExecution(Usec);
+    return TRUE;
+}
+
+//
 // NvmeWaitForReady - Wait for controller ready status
 //
 BOOLEAN NvmeWaitForReady(IN PHW_DEVICE_EXTENSION DevExt, IN BOOLEAN WaitForReady)
@@ -43,7 +58,13 @@ BOOLEAN NvmeWaitForReady(IN PHW_DEVICE_EXTENSION DevExt, IN BOOLEAN WaitForReady
     
     while (timeout > 0) {
         csts = NvmeReadReg32(DevExt, NVME_REG_CSTS);
-        
+
+        // All ones: the controller is gone (pulled, its link down) and
+        // neither sets nor clears RDY; no use waiting 5 s for it
+        if (csts == 0xFFFFFFFF) {
+            return FALSE;
+        }
+
         if (WaitForReady) {
             if (csts & NVME_CSTS_RDY) {
                 return TRUE;
@@ -54,7 +75,9 @@ BOOLEAN NvmeWaitForReady(IN PHW_DEVICE_EXTENSION DevExt, IN BOOLEAN WaitForReady
             }
         }
         
-        ScsiPortStallExecution(1000);  // Wait 1ms
+        if (DevExt->HpTimerSetup || !NvmeSetupStall(DevExt, 1000)) {
+            return FALSE;
+        }
         timeout--;
     }
     
@@ -103,7 +126,7 @@ static BOOLEAN NvmeSubmitCommand(IN PHW_DEVICE_EXTENSION DevExt, IN PNVME_QUEUE 
 
 #ifdef NVMENT_DBG_CMD
     // Dump the command for debugging
-    ScsiDebugPrint(0, "NVMENT: NvmeSubmitCommand - QID=%d Tail=%d\n", Queue->QueueId, Queue->SubmissionQueueTail);
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeSubmitCommand - QID=%d Tail=%d\n", Queue->QueueId, Queue->SubmissionQueueTail);
     ScsiDebugPrint(0, "  CDW0=%08X (OPC=%02X Flags=%02X CID=%04X) NSID=%08X CDW2=%08X CDW3=%08X\n",
                    sqEntry->CDW0.AsUlong, sqEntry->CDW0.Fields.Opcode, sqEntry->CDW0.Fields.Flags,
                    sqEntry->CDW0.Fields.CommandId, sqEntry->NSID, sqEntry->CDW2, sqEntry->CDW3);
@@ -180,24 +203,36 @@ BOOLEAN NvmeAdminSync(IN PHW_DEVICE_EXTENSION DevExt, IN PNVME_COMMAND Cmd, IN U
 {
     ULONG elapsed;
 
-    Cmd->CDW0.Fields.CommandId = ADMIN_CID_SYNC;
-    DevExt->SyncDone = FALSE;
-    DevExt->SyncStatus = 0;
-    DevExt->SyncDw0 = 0;
-
-    if (!NvmeSubmitCommand(DevExt, &DevExt->AdminQueue, Cmd)) {
-#ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: NvmeAdminSync - admin queue full (opc %02X)\n", Cmd->CDW0.Fields.Opcode);
-#endif
+    if (DevExt->HpSettingUp && DevExt->HpSetupFailed) {
         return FALSE;
+    }
+    if (!DevExt->HpAdminPending) {
+        Cmd->CDW0.Fields.CommandId = ADMIN_CID_SYNC;
+        DevExt->SyncDone = FALSE;
+        DevExt->SyncStatus = 0;
+        DevExt->SyncDw0 = 0;
+
+        if (!NvmeSubmitCommand(DevExt, &DevExt->AdminQueue, Cmd)) {
+#ifdef NVMENT_DBG
+            ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeAdminSync - admin queue full (opc %02X)\n", Cmd->CDW0.Fields.Opcode);
+#endif
+            return FALSE;
+        }
+        DevExt->HpAdminStartedUsec = DevExt->HpRecoveryUsec;
+    } else if (DevExt->HpRecoveryUsec - DevExt->HpAdminStartedUsec >=
+               NVMENT_HOTPLUG_ADMIN_TIMEOUT_USEC) {
+        // A lost command can leave RDY and the admin ring registers intact.
+        // Force setup through a confirmed disable before reusing its CID.
+        goto timeout;
     }
 
     for (elapsed = 0; elapsed < TimeoutMs * 100; elapsed++) {
         NvmeProcessAdminCompletion(DevExt);
         if (DevExt->SyncDone) {
+            DevExt->HpAdminPending = FALSE;
 #ifdef NVMENT_DBG
             if (DevExt->SyncStatus != NVME_SC_SUCCESS) {
-                ScsiDebugPrint(0, "NVMENT: NvmeAdminSync - opc %02X status %04X\n",
+                ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeAdminSync - opc %02X status %04X\n",
                                Cmd->CDW0.Fields.Opcode, DevExt->SyncStatus);
             }
 #endif
@@ -206,10 +241,25 @@ BOOLEAN NvmeAdminSync(IN PHW_DEVICE_EXTENSION DevExt, IN PNVME_COMMAND Cmd, IN U
         if (NvmeReadReg32(DevExt, NVME_REG_CSTS) & NVME_CSTS_CFS) {
             break;
         }
-        ScsiPortStallExecution(10);
+        if (!NvmeSetupStall(DevExt, 10)) {
+            if (DevExt->HpSettingUp && DevExt->HpSetupStage && !DevExt->DumpMode) {
+                // Only the current setup stage may poll this CID.
+                DevExt->HpAdminPending = TRUE;
+                DevExt->HpSetupYield = TRUE;
+                return FALSE;
+            }
+            break;
+        }
+    }
+timeout:
+    DevExt->HpAdminPending = FALSE;
+    if (DevExt->HpSettingUp) {
+        // This command may still complete. Require a confirmed reset
+        // before issuing another admin command with its CID.
+        DevExt->HpSetupFailed = TRUE;
     }
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: NvmeAdminSync - opc %02X timed out, CSTS=%08X\n",
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeAdminSync - opc %02X timed out, CSTS=%08X\n",
                    Cmd->CDW0.Fields.Opcode, NvmeReadReg32(DevExt, NVME_REG_CSTS));
 #endif
     return FALSE;
@@ -409,7 +459,7 @@ VOID NvmeCaptureBiosQueue(IN PHW_DEVICE_EXTENSION DevExt)
         }
     }
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: BIOS I/O queue 1: CQ %08X x %u, SQ x %u\n", cqBase, cqSize, sqSize);
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: BIOS I/O queue 1: CQ %08X x %u, SQ x %u\n", cqBase, cqSize, sqSize);
 #endif
 }
 
@@ -539,8 +589,7 @@ static VOID NvmeSetupBiosQueue(IN PHW_DEVICE_EXTENSION DevExt)
         NvmeRingDoorbell(DevExt, 1, TRUE, (USHORT)sqt);
         for (k = 0; k < m; k++) {
             for (wait = 0; NvmeBiosCqPhase(DevExt, cqh) != ph; wait++) {
-                if (wait >= 100000) goto fail;      // 1 s
-                ScsiPortStallExecution(10);
+                if (wait >= 100000 || !NvmeSetupStall(DevExt, 10)) goto fail;
             }
             if (++cqh == cqSize) {
                 cqh = 0;
@@ -552,7 +601,7 @@ static VOID NvmeSetupBiosQueue(IN PHW_DEVICE_EXTENSION DevExt)
     }
     DevExt->BiosQueueOn = TRUE;
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: BIOS queue 1 answering, head %u phase %u tail %u (%u steps)\n", h, phase, sqTail, n);
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: BIOS queue 1 answering, head %u phase %u tail %u (%u steps)\n", h, phase, sqTail, n);
 #endif
     return;
 
@@ -576,84 +625,84 @@ fail:
 // controller allows. Queue 1 must be created; a further one that fails is
 // left out.
 //
-BOOLEAN NvmeCreateIoQueues(IN PHW_DEVICE_EXTENSION DevExt)
+enum { HpCreateCq = 1, HpCreateSq, HpDeleteCq };
+
+static BOOLEAN NvmeCreateIoQueues(IN PHW_DEVICE_EXTENSION DevExt)
 {
     NVME_COMMAND cmd;
-    ULONG wanted = DevExt->IoQueuesAllocated, i;
+    ULONG wanted = DevExt->IoQueuesAllocated;
+    BOOLEAN ok;
 
+    if (DevExt->HpQueueStage == 0) {
 #ifdef NVMENT_W9X
-    // Windows 9x: the queues get IDs from 2 on, and queue ID 1 stays free. A BIOS
-    // that serves the disk through INT 13h set up queue 1 for itself. When Windows
-    // could not match the disk to that BIOS drive (its real-mode check reads the MBR
-    // through INT 13h), it keeps an MS-DOS compatibility-mode drive, and each access
-    // to it rings queue 1's doorbells. With queue 1 ours, the controller then ran
-    // stale entries of our queue and completed them to us (exception 0E in
-    // SCSIPORT.PDR); now the doorbell belongs to no queue, the controller ignores it
-    // and only the BIOS call fails.
-    {
-        ULONG ask = wanted + 1, base = 1;
-
-        memset(&cmd, 0, sizeof(cmd));
-        cmd.CDW0.Fields.Opcode = NVME_ADMIN_SET_FEATURES;
-        cmd.CDW10 = NVME_FEAT_NUM_QUEUES;
-        cmd.CDW11 = ((ask - 1) << 16) | (ask - 1);
-        if (NvmeAdminSync(DevExt, &cmd, NVMENT_ADMIN_TIMEOUT_MS)) {
-            ULONG nsqa = (DevExt->SyncDw0 & 0xFFFF) + 1, ncqa = (DevExt->SyncDw0 >> 16) + 1;
-            if (ask > nsqa) ask = nsqa;
-            if (ask > ncqa) ask = ncqa;
-        } else {
-            ask = 1;
+        ULONG ask = wanted + 1, base = 1, i;
+#else
+        ULONG ask = wanted;
+#endif
+        if (ask > 1) {
+            memset(&cmd, 0, sizeof(cmd));
+            cmd.CDW0.Fields.Opcode = NVME_ADMIN_SET_FEATURES;
+            cmd.CDW10 = NVME_FEAT_NUM_QUEUES;
+            cmd.CDW11 = ((ask - 1) << 16) | (ask - 1);
+            ok = NvmeAdminSync(DevExt, &cmd, NVMENT_ADMIN_TIMEOUT_MS);
+            if (DevExt->HpSetupYield || DevExt->HpSetupFailed) return FALSE;
+            if (ok) {
+                ULONG nsqa = (DevExt->SyncDw0 & 0xFFFF) + 1;
+                ULONG ncqa = (DevExt->SyncDw0 >> 16) + 1;
+                if (ask > nsqa) ask = nsqa;
+                if (ask > ncqa) ask = ncqa;
+            } else {
+                ask = 1;
+            }
         }
+#ifdef NVMENT_W9X
         if (ask >= 2) {
             base = 2;
             ask--;
         }
-        if (wanted > ask) wanted = ask;
         for (i = 0; i < DevExt->IoQueuesAllocated; i++) {
             NvmeIoQueue(DevExt, i)->QueueId = (USHORT)(base + i);
         }
         DevExt->BiosQueueOn = FALSE;
-        if (base == 2) {
-            NvmeSetupBiosQueue(DevExt);
-        }
-    }
-#else
-    if (wanted > 1) {
-        memset(&cmd, 0, sizeof(cmd));
-        cmd.CDW0.Fields.Opcode = NVME_ADMIN_SET_FEATURES;
-        cmd.CDW10 = NVME_FEAT_NUM_QUEUES;
-        cmd.CDW11 = ((wanted - 1) << 16) | (wanted - 1);
-        if (NvmeAdminSync(DevExt, &cmd, NVMENT_ADMIN_TIMEOUT_MS)) {
-            // DW0: completion queues (31:16) and submission queues (15:0) allocated, 0-based
-            ULONG nsqa = (DevExt->SyncDw0 & 0xFFFF) + 1, ncqa = (DevExt->SyncDw0 >> 16) + 1;
-            if (wanted > nsqa) wanted = nsqa;
-            if (wanted > ncqa) wanted = ncqa;
-        } else {
-            wanted = 1;
-        }
-    }
+        // Reserve queue 1 for BIOS INT 13h where possible. Its synchronous
+        // compatibility setup is used only outside bounded recovery.
+        if (base == 2 && !DevExt->HpSettingUp) NvmeSetupBiosQueue(DevExt);
 #endif
-
-    DevExt->IoQueueCount = 0;
-    DevExt->IoCapacity = 0;
-    for (i = 0; i < wanted; i++) {
-        PNVME_QUEUE q = NvmeIoQueue(DevExt, i);
-        if (!NvmeCreateIoCQ(DevExt, q)) {
-            break;
-        }
-        if (!NvmeCreateIoSQ(DevExt, q)) {
-            // The completion queue alone is of no use
-            memset(&cmd, 0, sizeof(cmd));
-            cmd.CDW0.Fields.Opcode = NVME_ADMIN_DELETE_CQ;
-            cmd.CDW10 = q->QueueId;
-            NvmeAdminSync(DevExt, &cmd, NVMENT_ADMIN_TIMEOUT_MS);
-            break;
-        }
-        DevExt->IoQueueCount++;
-        DevExt->IoCapacity += (ULONG)q->QueueSize - 1;
+        DevExt->HpQueuesWanted = wanted < ask ? wanted : ask;
+        DevExt->IoQueueCount = 0;
+        DevExt->IoCapacity = 0;
+        DevExt->HpQueueStage = HpCreateCq;
     }
+    while (DevExt->IoQueueCount < DevExt->HpQueuesWanted) {
+        PNVME_QUEUE q = NvmeIoQueue(DevExt, DevExt->IoQueueCount);
+        if (DevExt->HpQueueStage == HpCreateCq) {
+            ok = NvmeCreateIoCQ(DevExt, q);
+            if (DevExt->HpSetupYield || DevExt->HpSetupFailed) return FALSE;
+            if (!ok) break;
+            DevExt->HpQueueStage = HpCreateSq;
+        }
+        if (DevExt->HpQueueStage == HpCreateSq) {
+            ok = NvmeCreateIoSQ(DevExt, q);
+            if (DevExt->HpSetupYield || DevExt->HpSetupFailed) return FALSE;
+            if (ok) {
+                DevExt->IoQueueCount++;
+                DevExt->IoCapacity += (ULONG)q->QueueSize - 1;
+                DevExt->HpQueueStage = HpCreateCq;
+                continue;
+            }
+            DevExt->HpQueueStage = HpDeleteCq;
+        }
+        // A completion queue without a submission queue is of no use.
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.CDW0.Fields.Opcode = NVME_ADMIN_DELETE_CQ;
+        cmd.CDW10 = q->QueueId;
+        NvmeAdminSync(DevExt, &cmd, NVMENT_ADMIN_TIMEOUT_MS);
+        if (DevExt->HpSetupYield || DevExt->HpSetupFailed) return FALSE;
+        break;
+    }
+    DevExt->HpQueueStage = 0;
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: %u I/O queue pair(s) of %u entries (%u wanted)\n",
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: %u I/O queue pair(s) of %u entries (%u wanted)\n",
                    DevExt->IoQueueCount, (ULONG)DevExt->IoQueue.QueueSize, DevExt->IoQueuesAllocated);
 #endif
     return (BOOLEAN)(DevExt->IoQueueCount != 0);
@@ -667,7 +716,7 @@ static BOOLEAN NvmeIdentifyInto(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Namespa
 {
     NVME_COMMAND cmd;
 
-    memset(Buffer, 0, NVME_PAGE_SIZE);
+    if (!DevExt->HpAdminPending) memset(Buffer, 0, NVME_PAGE_SIZE);
     memset(&cmd, 0, sizeof(NVME_COMMAND));
     cmd.CDW0.Fields.Opcode = NVME_ADMIN_IDENTIFY;
     cmd.NSID = NamespaceId;
@@ -684,28 +733,45 @@ static BOOLEAN NvmeIdentifySync(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Namespa
                             NVMENT_ADMIN_TIMEOUT_MS);
 }
 
-//
-// NvmeIdentifyController - Identify Controller: strings, MDTS, features
-//
-BOOLEAN NvmeIdentifyController(IN PHW_DEVICE_EXTENSION DevExt)
+// Set the controller transfer ceiling before namespace metadata can clamp it.
+static VOID NvmeApplyTransfer(IN PHW_DEVICE_EXTENSION DevExt, IN UCHAR Mdts)
 {
-    PNVME_IDENTIFY_CONTROLLER ctrlData = (PNVME_IDENTIFY_CONTROLLER)DevExt->UtilityBuffer;
     ULONG driverMaxTransfer;
-    ULONG ps;
 
-    if (!NvmeIdentifySync(DevExt, 0, NVME_CNS_CONTROLLER)) {
-        return FALSE;
+    // Read MDTS (Maximum Data Transfer Size)
+    // Per NVMe spec: MDTS specifies the maximum data transfer size for a command
+    // Value is in units of minimum memory page size (CAP.MPSMIN)
+    // Maximum transfer = 2^MDTS * minimum page size
+    // If MDTS is 0, there is no maximum transfer size limit from the controller
+    DevExt->MaxDataTransferSizePower = Mdts;
+
+    // Driver maximum: One PRP list page with 512 entries * 4KB per entry = 2MB
+    driverMaxTransfer = 512 << NVME_PAGE_SHIFT;
+
+    if (DevExt->MaxDataTransferSizePower == 0 || DevExt->MaxDataTransferSizePower > 9) {
+        // No controller-imposed limit, or one above ours
+        DevExt->MaxTransferSizeBytes = driverMaxTransfer;
+    } else {
+        // Calculate: 2^MDTS * PageSize (PageSize = 4KB)
+        DevExt->MaxTransferSizeBytes = (1UL << (DevExt->MaxDataTransferSizePower + NVME_PAGE_SHIFT));
+
+        // Clamp to driver maximum
+        if (DevExt->MaxTransferSizeBytes > driverMaxTransfer) {
+            DevExt->MaxTransferSizeBytes = driverMaxTransfer;
+        }
     }
+    // Set up again: never more than ScsiPort was told at the start
+    if (DevExt->TransferReported && DevExt->MaxTransferSizeBytes > DevExt->ReportedTransfer) {
+        DevExt->MaxTransferSizeBytes = DevExt->ReportedTransfer;
+    }
+}
 
-    // Copy and null-terminate strings
-    memcpy(DevExt->ControllerSerialNumber, ctrlData->SerialNumber, 20);
-    DevExt->ControllerSerialNumber[20] = 0;
-
-    memcpy(DevExt->ControllerModelNumber, ctrlData->ModelNumber, 40);
-    DevExt->ControllerModelNumber[40] = 0;
-
-    memcpy(DevExt->ControllerFirmwareRevision, ctrlData->FirmwareRevision, 8);
-    DevExt->ControllerFirmwareRevision[8] = 0;
+//
+// Publish Identify Controller data after identity and LUN validation.
+//
+static VOID NvmeApplyController(IN PHW_DEVICE_EXTENSION DevExt, IN PNVME_IDENTIFY_CONTROLLER ctrlData)
+{
+    ULONG ps;
 
     DevExt->NumberOfNamespaces = ctrlData->NumberOfNamespaces;
     DevExt->Oncs = ctrlData->Oncs;
@@ -746,42 +812,15 @@ BOOLEAN NvmeIdentifyController(IN PHW_DEVICE_EXTENSION DevExt)
         }
     }
 
-    // Read MDTS (Maximum Data Transfer Size)
-    // Per NVMe spec: MDTS specifies the maximum data transfer size for a command
-    // Value is in units of minimum memory page size (CAP.MPSMIN)
-    // Maximum transfer = 2^MDTS * minimum page size
-    // If MDTS is 0, there is no maximum transfer size limit from the controller
-    DevExt->MaxDataTransferSizePower = ctrlData->MaxDataTransferSize;
-
-    // Driver maximum: One PRP list page with 512 entries * 4KB per entry = 2MB
-    driverMaxTransfer = 512 << NVME_PAGE_SHIFT;
-
-    if (DevExt->MaxDataTransferSizePower == 0 || DevExt->MaxDataTransferSizePower > 9) {
-        // No controller-imposed limit, or one above ours
-        DevExt->MaxTransferSizeBytes = driverMaxTransfer;
-    } else {
-        // Calculate: 2^MDTS * PageSize (PageSize = 4KB)
-        DevExt->MaxTransferSizeBytes = (1UL << (DevExt->MaxDataTransferSizePower + NVME_PAGE_SHIFT));
-
-        // Clamp to driver maximum
-        if (DevExt->MaxTransferSizeBytes > driverMaxTransfer) {
-            DevExt->MaxTransferSizeBytes = driverMaxTransfer;
-        }
-    }
-    // Set up again: never more than ScsiPort was told at the start
-    if (DevExt->TransferReported && DevExt->MaxTransferSizeBytes > DevExt->ReportedTransfer) {
-        DevExt->MaxTransferSizeBytes = DevExt->ReportedTransfer;
-    }
 
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: Identified controller - Model: %.40s SN: %.20s FW: %.8s NN: %u\n",
-                DevExt->ControllerModelNumber, DevExt->ControllerSerialNumber,
-                DevExt->ControllerFirmwareRevision, DevExt->NumberOfNamespaces);
-    ScsiDebugPrint(0, "NVMENT: MDTS=%u max transfer %u bytes, ONCS=%04X VWC=%u NPSS=%u idle PS=%u\n",
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: Identified controller - Model: %.40s SN: %.20s FW: %.8s NN: %u\n",
+                ctrlData->ModelNumber, ctrlData->SerialNumber,
+                ctrlData->FirmwareRevision, DevExt->NumberOfNamespaces);
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: MDTS=%u max transfer %u bytes, ONCS=%04X VWC=%u NPSS=%u idle PS=%u\n",
                 DevExt->MaxDataTransferSizePower, DevExt->MaxTransferSizeBytes,
                 DevExt->Oncs, DevExt->VwcPresent, DevExt->Npss, DevExt->IdlePowerState);
 #endif
-    return TRUE;
 }
 
 //
@@ -790,15 +829,15 @@ BOOLEAN NvmeIdentifyController(IN PHW_DEVICE_EXTENSION DevExt)
 static BOOLEAN NvmeAddNamespaceData(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG NamespaceId,
                                     IN PNVME_IDENTIFY_NAMESPACE nsData, IN ULONG Slot);
 
-static VOID NvmeAddNamespace(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG NamespaceId)
+static BOOLEAN NvmeHasBytes(IN const UCHAR *Bytes, IN ULONG Length)
 {
-    if (DevExt->LunCount >= NVMENT_MAX_LUNS) {
-        return;
+    ULONG i;
+    for (i = 0; i < Length; i++) {
+        if (Bytes[i] != 0) {
+            return TRUE;
+        }
     }
-    if (!NvmeIdentifySync(DevExt, NamespaceId, NVME_CNS_NAMESPACE)) {
-        return;
-    }
-    NvmeAddNamespaceData(DevExt, NamespaceId, (PNVME_IDENTIFY_NAMESPACE)DevExt->UtilityBuffer, DevExt->LunCount);
+    return FALSE;
 }
 
 //
@@ -814,7 +853,11 @@ static BOOLEAN NvmeAddNamespaceData(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Nam
     USHORT ms, metaSize;
     BOOLEAN piAct;
 
-    if (Slot >= NVMENT_MAX_LUNS || nsData->NamespaceSize == 0) {
+    // NVMe 1.x reserves FLBAS[6:5]. NVMe 2.x uses them for extended
+    // format indices when more formats are reported; we support LBAF0..15.
+    if (Slot >= NVMENT_MAX_LUNS || nsData->NamespaceSize == 0 ||
+        (DevExt->Version >= 0x00020000 && nsData->NumberOfLbaFormats >= 16 &&
+         (nsData->FormattedLbaSize & 0x60) != 0)) {
         return FALSE;
     }
 
@@ -824,7 +867,7 @@ static BOOLEAN NvmeAddNamespaceData(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Nam
     ms = nsData->LbaFormats[format].MetadataSize;
 
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: NSID %u - blocks=%I64u LBAF%u (LBADS=%u MS=%u) NSFEAT=%02X\n",
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: NSID %u - blocks=%I64u LBAF%u (LBADS=%u MS=%u) NSFEAT=%02X\n",
                    NamespaceId, nsData->NamespaceSize, format, lbads, ms, nsData->NamespaceFeatures);
 #endif
 
@@ -842,7 +885,7 @@ static BOOLEAN NvmeAddNamespaceData(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Nam
             ms = 0xFFFF;
         } else if (dps != 0 && ms == 8) {
             piAct = TRUE;
-        } else if (ms <= NVMENT_MAX_META && lbads >= 9) {
+        } else if (ms <= NVMENT_MAX_META && lbads >= 9 && lbads <= 12) {
             ULONG blocks = DevExt->MaxTransferSizeBytes >> lbads;
             metaSize = ms;
             piAct = (BOOLEAN)(dps != 0);
@@ -860,7 +903,7 @@ static BOOLEAN NvmeAddNamespaceData(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Nam
     }
     if (lbads < 9 || lbads > 12 || ms == 0xFFFF) {
 #ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: NSID %u - LBA format not supported, skipped\n", NamespaceId);
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: NSID %u - LBA format not supported, skipped\n", NamespaceId);
 #endif
         return FALSE;
     }
@@ -870,7 +913,11 @@ static BOOLEAN NvmeAddNamespaceData(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Nam
     lun->GoneNsid = 0;
     lun->MetaSize = metaSize;
     lun->PiAct = piAct;
+    lun->NativeSize = nsData->NamespaceSize;
+    lun->NativeFormat = (UCHAR)(nsData->FormattedLbaSize & 0x1F);
+    lun->Protection = (UCHAR)(((PUCHAR)nsData)[29] & 0x0F);
     lun->SizeInBlocks = nsData->NamespaceSize;
+    lun->NativeLbaShift = lbads;
     lun->BlockShift = lbads;
     lun->BlockSize = 1UL << lbads;
     lun->LbaShift = 0;
@@ -884,13 +931,15 @@ static BOOLEAN NvmeAddNamespaceData(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Nam
         lun->SizeInBlocks >>= 3;
     }
     lun->Thin = (BOOLEAN)((nsData->NamespaceFeatures & NVME_NSFEAT_THIN) != 0);
+    memcpy(lun->Nguid, nsData->Nguid, sizeof(lun->Nguid));
+    memcpy(lun->Eui64, nsData->Eui64, sizeof(lun->Eui64));
     lun->NonTaggedInFlight = NULL;
     if (Slot == DevExt->LunCount) {
         DevExt->LunCount++;
     }
 
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: LUN %u = NSID %u, %u-byte blocks\n",
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: LUN %u = NSID %u, %u-byte blocks\n",
                    Slot, NamespaceId, lun->BlockSize);
 #endif
     return TRUE;
@@ -899,41 +948,110 @@ static BOOLEAN NvmeAddNamespaceData(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Nam
 //
 // NvmeIdentifyNamespace - Find the active namespaces, one LUN each
 //
-BOOLEAN NvmeIdentifyNamespace(IN PHW_DEVICE_EXTENSION DevExt)
+static BOOLEAN NvmeReadNamespaceIds(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG NamespaceCount)
 {
-    ULONG nsids[NVMENT_MAX_LUNS * 2];
     ULONG count = 0;
-    ULONG i;
+    BOOLEAN listed = FALSE;
 
-    DevExt->LunCount = 0;
-    memset(DevExt->Luns, 0, sizeof(DevExt->Luns));
-
-    // NVMe 1.1+: active namespace list; otherwise try the first namespace IDs
-    if (DevExt->Version >= 0x00010100 && NvmeIdentifySync(DevExt, 0, NVME_CNS_ACTIVE_NS)) {
+    if (DevExt->Version >= 0x00010100) {
+        listed = NvmeIdentifySync(DevExt, 0, NVME_CNS_ACTIVE_NS);
+        if (DevExt->HpSetupYield || DevExt->HpSetupFailed ||
+            (!listed && DevExt->IdentityHeld)) return FALSE;
+    }
+    if (listed) {
         PULONG list = (PULONG)DevExt->UtilityBuffer;
         while (count < NVMENT_MAX_LUNS * 2 && list[count] != 0) {
-            nsids[count] = list[count];
+            DevExt->HpNsIds[count] = list[count];
             count++;
         }
     } else {
-        for (i = 1; i <= DevExt->NumberOfNamespaces && count < NVMENT_MAX_LUNS * 2; i++) {
-            nsids[count++] = i;
+        while (count < NVMENT_MAX_LUNS * 2 && count < NamespaceCount) {
+            DevExt->HpNsIds[count] = count + 1;
+            count++;
         }
     }
+    DevExt->HpNsCount = count;
+    DevExt->HpNsCursor = 0;
+    DevExt->HpNsRetry = FALSE;
+    DevExt->LunCount = 0;
+    memset(DevExt->Luns, 0, sizeof(DevExt->Luns));
+    return TRUE;
+}
 
-    for (i = 0; i < count && DevExt->LunCount < NVMENT_MAX_LUNS; i++) {
+static BOOLEAN NvmeRejectSetup(IN PHW_DEVICE_EXTENSION DevExt, IN BOOLEAN Replaced);
+static BOOLEAN NvmeSameSavedNamespace(IN PNVME_LUN Prev, IN PNVME_LUN Lun);
+
+static BOOLEAN NvmeMissingNamespaceIds(IN PNVME_LUN Prev, IN PNVME_IDENTIFY_NAMESPACE Data)
+{
+    // Zero is valid for optional IDs the drive has never reported.
+    return (BOOLEAN)((NvmeHasBytes(Prev->Nguid, sizeof(Prev->Nguid)) &&
+                      !NvmeHasBytes(Data->Nguid, sizeof(Data->Nguid))) ||
+                     (NvmeHasBytes(Prev->Eui64, sizeof(Prev->Eui64)) &&
+                      !NvmeHasBytes(Data->Eui64, sizeof(Data->Eui64))));
+}
+
+static BOOLEAN NvmeNamespaceIdentityIncomplete(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Nsid,
+                                               IN PNVME_IDENTIFY_NAMESPACE Data, IN PNVME_LUN Lun)
+{
+    ULONG k;
+    BOOLEAN incomplete = FALSE;
+
+    // Match the live slot first, just as NvmeMatchNamespaces does.
+    for (k = 0; k < DevExt->PrevLunCount; k++) {
+        PNVME_LUN prev = &DevExt->PrevLuns[k];
+        if (prev->NamespaceId == Nsid) return NvmeMissingNamespaceIds(prev, Data);
+    }
+    for (k = 0; k < DevExt->PrevLunCount; k++) {
+        PNVME_LUN prev = &DevExt->PrevLuns[k];
+        if (prev->NamespaceId != 0 || prev->GoneNsid != Nsid) continue;
+        if (Lun != NULL && NvmeSameSavedNamespace(prev, Lun)) return FALSE;
+        if (NvmeMissingNamespaceIds(prev, Data)) incomplete = TRUE;
+    }
+    return incomplete;
+}
+
+static BOOLEAN NvmeIdentifyNamespaces(IN PHW_DEVICE_EXTENSION DevExt)
+{
+    PNVME_IDENTIFY_NAMESPACE data = (PNVME_IDENTIFY_NAMESPACE)DevExt->UtilityBuffer;
+
+    while (DevExt->HpNsCursor < DevExt->HpNsCount && DevExt->LunCount < NVMENT_MAX_LUNS) {
+        ULONG nsid = DevExt->HpNsIds[DevExt->HpNsCursor];
         ULONG k;
-        for (k = 0; k < DevExt->NsOffCount && DevExt->NsOff[k] != nsids[i]; k++) ;
-        if (k < DevExt->NsOffCount) {
-#ifdef NVMENT_DBG
-            ScsiDebugPrint(0, "NVMENT: NSID %u turned off (OFF=)\n", nsids[i]);
-#endif
-            continue;
-        }
-        NvmeAddNamespace(DevExt, nsids[i]);
-    }
+        for (k = 0; k < DevExt->NsOffCount && DevExt->NsOff[k] != nsid; k++) ;
+        if (k == DevExt->NsOffCount) {
+            if (NvmeIdentifySync(DevExt, nsid, NVME_CNS_NAMESPACE)) {
+                ULONG slot = DevExt->LunCount;
+                PNVME_LUN lun = NULL;
 
-    // Keep LUN 0 usable for SMART/IOCTLs even without a namespace
+                // Retry an empty page once, except on the final attempt.
+                if (DevExt->IdentityHeld && !NvmeHasBytes((const UCHAR *)data, sizeof(*data))) {
+                    if (!DevExt->HpNsRetry && !DevExt->HpSetupFinal) {
+                        DevExt->HpNsRetry = TRUE;
+                        continue;
+                    }
+                    for (k = 0; k < DevExt->PrevLunCount; k++) {
+                        PNVME_LUN prev = &DevExt->PrevLuns[k];
+                        if (prev->NamespaceId == nsid ||
+                            (prev->NamespaceId == 0 && prev->GoneNsid == nsid)) {
+                            return NvmeRejectSetup(DevExt, FALSE);
+                        }
+                    }
+                    if (DevExt->Version >= 0x00010100) return NvmeRejectSetup(DevExt, FALSE);
+                }
+                if (NvmeAddNamespaceData(DevExt, nsid, data, slot)) lun = &DevExt->Luns[slot];
+                if (DevExt->IdentityHeld && NvmeNamespaceIdentityIncomplete(DevExt, nsid, data, lun)) {
+                    return NvmeRejectSetup(DevExt, FALSE);
+                }
+            } else if (DevExt->HpSetupYield || DevExt->HpSetupFailed) {
+                return FALSE;
+            } else if (DevExt->IdentityHeld) {
+                return NvmeRejectSetup(DevExt, FALSE);
+            }
+        }
+        DevExt->HpNsRetry = FALSE;
+        DevExt->HpNsCursor++;
+    }
+    // Keep LUN 0 usable for SMART/IOCTLs even without a namespace.
     return TRUE;
 }
 
@@ -956,17 +1074,17 @@ VOID NvmeSubmitAer(IN PHW_DEVICE_EXTENSION DevExt)
 }
 
 //
-// NvmeStartAer - After the controller was set up: which events it reports
-// (Asynchronous Event Configuration), then the first request. On with the
-// hot-plug check (it reads the event's log page and asks again).
+// Configure asynchronous events before publishing the adapter as ready.
+// The first AER is submitted after startup finishes.
 //
-VOID NvmeStartAer(IN PHW_DEVICE_EXTENSION DevExt)
+static VOID NvmeConfigureAer(IN PHW_DEVICE_EXTENSION DevExt)
 {
     NVME_COMMAND cmd;
     ULONG events = 0x1F;                        // SMART / health critical warnings
 
     DevExt->AerOutstanding = FALSE;
     DevExt->AerLogPending = FALSE;
+    DevExt->AerLogInFlight = FALSE;
     DevExt->AerOn = (BOOLEAN)(DevExt->HotPlug && !DevExt->DumpMode);
     if (!DevExt->AerOn) {
         return;
@@ -982,50 +1100,86 @@ VOID NvmeStartAer(IN PHW_DEVICE_EXTENSION DevExt)
     cmd.CDW10 = NVME_FEAT_ASYNC_EVENT;
     cmd.CDW11 = events;
     NvmeAdminSync(DevExt, &cmd, NVMENT_ADMIN_TIMEOUT_MS);
-    NvmeSubmitAer(DevExt);
-#ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: asynchronous events %03X, request %s\n", events,
-                   DevExt->AerOutstanding ? "outstanding" : "not taken");
-#endif
 }
 
 //
-// NvmeAerReadLog - Timer: the log page of the last event (reading it clears
-// the event, RAE = 0), what it means for the driver, the next request
+// NvmeAerReadLog - Timer: ask for the log page of the last event (reading
+// it clears the event, RAE = 0). The command is submitted and not waited
+// for: NvmeAerLogDone takes its completion wherever completions are found
+// (interrupt, Fast Polling, the timer), so the timer never waits for the
+// controller. A read the controller has not answered after
+// NVMENT_AER_LOG_TICKS checks ends the events: its page stays taken, since
+// the controller may still write it, until the next setup.
 //
 VOID NvmeAerReadLog(IN PHW_DEVICE_EXTENSION DevExt)
 {
     NVME_COMMAND cmd;
     UCHAR page;
-    PUCHAR buffer;
     ULONG bytes = (DevExt->AerLog == 0x04) ? NVME_PAGE_SIZE : 512;
 
+    if (DevExt->AerLogInFlight) {
+        if (++DevExt->AerLogTicks >= NVMENT_AER_LOG_TICKS) {
+            DevExt->AerLogPending = FALSE;
+            DevExt->AerOn = FALSE;
+        }
+        return;
+    }
+    if (!DevExt->AerOn || DevExt->Stopped || !DevExt->InitComplete) {
+        DevExt->AerLogPending = FALSE;
+        return;
+    }
     page = AllocatePrpListPage(DevExt);
     if (page == 0xFF) {
         return;                                 // pool busy: the next check
     }
-    buffer = (PUCHAR)GetPrpListPageVirtual(DevExt, page);
-    memset(buffer, 0, NVME_PAGE_SIZE);
+    memset(GetPrpListPageVirtual(DevExt, page), 0, NVME_PAGE_SIZE);
     memset(&cmd, 0, sizeof(cmd));
     cmd.CDW0.Fields.Opcode = NVME_ADMIN_GET_LOG_PAGE;
+    cmd.CDW0.Fields.CommandId = ADMIN_CID_AER_LOG;
     cmd.NSID = 0xFFFFFFFF;
     cmd.PRP1 = GetPrpListPagePhysical(DevExt, page).QuadPart;
     cmd.CDW10 = DevExt->AerLog | (((bytes / 4) - 1) << 16);
+    if (!NvmeSubmitCommand(DevExt, &DevExt->AdminQueue, &cmd)) {
+        FreePrpListPage(DevExt, page);          // admin queue full: the next check
+        return;
+    }
+    DevExt->AerLogPage = page;
+    DevExt->AerLogTicks = 0;
+    DevExt->AerLogInFlight = TRUE;
     DevExt->AerLogPending = FALSE;
-    if (!NvmeAdminSync(DevExt, &cmd, NVMENT_HOTPLUG_ADMIN_MS) && !DevExt->SyncDone) {
-        // No answer: the page may still be written, and no further events
+}
+
+//
+// NvmeAerLogDone - The event's log page read (ADMIN_CID_AER_LOG) completed:
+// what it means for the driver, its page given back, the next request. A
+// read that failed leaves the event set in the controller, which then
+// reports none of its kind: no further requests.
+//
+VOID NvmeAerLogDone(IN PHW_DEVICE_EXTENSION DevExt, IN USHORT Status)
+{
+    PUCHAR buffer;
+
+    if (!DevExt->AerLogInFlight) {
+        return;                                 // ended by a reset or a removal
+    }
+    DevExt->AerLogInFlight = FALSE;
+    buffer = (PUCHAR)GetPrpListPageVirtual(DevExt, DevExt->AerLogPage);
+#ifdef NVMENT_DBG
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: event type %u info %02X log %02X, log read status %04X\n",
+                   DevExt->AerType, DevExt->AerInfo, DevExt->AerLog, Status);
+#endif
+    // The event's kind comes with the event itself; only the health byte
+    // needs the page
+    if (DevExt->AerType == NVME_AER_TYPE_NOTICE && DevExt->AerInfo == NVME_AER_NOTICE_NS_CHANGED) {
+        DevExt->NsChangePending = TRUE;
+    } else if (DevExt->AerType == NVME_AER_TYPE_SMART && Status == NVME_SC_SUCCESS) {
+        DevExt->HealthWarning = buffer[0];
+    }
+    FreePrpListPage(DevExt, DevExt->AerLogPage);
+    if (Status != NVME_SC_SUCCESS) {
         DevExt->AerOn = FALSE;
         return;
     }
-#ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: event type %u info %02X log %02X\n", DevExt->AerType, DevExt->AerInfo, DevExt->AerLog);
-#endif
-    if (DevExt->AerType == NVME_AER_TYPE_NOTICE && DevExt->AerInfo == NVME_AER_NOTICE_NS_CHANGED) {
-        DevExt->NsChangePending = TRUE;
-    } else if (DevExt->AerType == NVME_AER_TYPE_SMART) {
-        DevExt->HealthWarning = buffer[0];
-    }
-    FreePrpListPage(DevExt, page);
     NvmeSubmitAer(DevExt);
 }
 
@@ -1036,6 +1190,20 @@ VOID NvmeAerReadLog(IN PHW_DEVICE_EXTENSION DevExt)
 // namespace (requests fail); a new one gets the next free LUN, never one
 // a namespace had before. TRUE when something changed.
 //
+static BOOLEAN NvmeSameNamespaceData(IN PNVME_LUN Lun, IN PNVME_IDENTIFY_NAMESPACE Data)
+{
+    UCHAR format = (UCHAR)(Data->FormattedLbaSize & NVME_FLBAS_INDEX_MASK);
+    USHORT metaSize = Lun->MetaSize != 0 ? Lun->MetaSize : (Lun->PiAct ? 8 : 0);
+
+    return (BOOLEAN)(Data->NamespaceSize == Lun->NativeSize &&
+        (Data->FormattedLbaSize & 0x1F) == Lun->NativeFormat &&
+        (((PUCHAR)Data)[29] & 0x0F) == Lun->Protection &&
+        Data->LbaFormats[format].LbaDataSize == Lun->NativeLbaShift &&
+        Data->LbaFormats[format].MetadataSize == metaSize &&
+        memcmp(Data->Nguid, Lun->Nguid, sizeof(Lun->Nguid)) == 0 &&
+        memcmp(Data->Eui64, Lun->Eui64, sizeof(Lun->Eui64)) == 0);
+}
+
 BOOLEAN NvmeHotPlugNamespaces(IN PHW_DEVICE_EXTENSION DevExt)
 {
     ULONG nsids[NVMENT_MAX_LUNS * 2];
@@ -1075,7 +1243,6 @@ BOOLEAN NvmeHotPlugNamespaces(IN PHW_DEVICE_EXTENSION DevExt)
         for (l = 0; l < DevExt->LunCount; l++) {
             PNVME_LUN lun = &DevExt->Luns[l];
             PNVME_IDENTIFY_NAMESPACE ns = (PNVME_IDENTIFY_NAMESPACE)buffer;
-            UCHAR f;
             if (lun->NamespaceId == 0) {
                 continue;
             }
@@ -1087,17 +1254,13 @@ BOOLEAN NvmeHotPlugNamespaces(IN PHW_DEVICE_EXTENSION DevExt)
                 }
                 continue;
             }
-            f = (UCHAR)(ns->FormattedLbaSize & NVME_FLBAS_INDEX_MASK);
-            if (ns->NamespaceSize == (lun->SizeInBlocks << lun->LbaShift) &&
-                ns->LbaFormats[f].LbaDataSize == (UCHAR)(lun->BlockShift - lun->LbaShift) &&
-                ns->LbaFormats[f].MetadataSize == (lun->MetaSize != 0 ? lun->MetaSize : (lun->PiAct ? 8 : 0))) {
+            if (NvmeSameNamespaceData(lun, ns)) {
                 continue;
             }
 #ifdef NVMENT_DBG
-            ScsiDebugPrint(0, "NVMENT: NSID %u changed its format (LUN %u)\n", lun->NamespaceId, l);
+            ScsiDebugPrint(0, "RDC NVMe driver for Windows: NSID %u changed its format (LUN %u)\n", lun->NamespaceId, l);
 #endif
-            lun->GoneNsid = lun->NamespaceId;
-            lun->GoneSize = ns->NamespaceSize + 1;     // never matches: a new LUN
+            lun->GoneNsid = 0;                         // the old slot cannot be reused
             lun->NamespaceId = 0;
             lun->SizeInBlocks = 0;
             changed = TRUE;
@@ -1129,10 +1292,9 @@ BOOLEAN NvmeHotPlugNamespaces(IN PHW_DEVICE_EXTENSION DevExt)
             continue;
         }
 #ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: NSID %u gone (LUN %u)\n", DevExt->Luns[l].NamespaceId, l);
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: NSID %u gone (LUN %u)\n", DevExt->Luns[l].NamespaceId, l);
 #endif
         DevExt->Luns[l].GoneNsid = DevExt->Luns[l].NamespaceId;
-        DevExt->Luns[l].GoneSize = DevExt->Luns[l].SizeInBlocks << DevExt->Luns[l].LbaShift;
         DevExt->Luns[l].NamespaceId = 0;
         DevExt->Luns[l].SizeInBlocks = 0;
         changed = TRUE;
@@ -1156,13 +1318,14 @@ BOOLEAN NvmeHotPlugNamespaces(IN PHW_DEVICE_EXTENSION DevExt)
             }
             continue;
         }
-        // The same namespace back (NSID and size): its old LUN (Windows 2000
-        // did not find a new LUN behind the gap the namespace left); any
-        // other one: the next LUN, never one another namespace had (all
-        // namespaces show the same INQUIRY data)
+        // The same namespace back (NSID, size, NGUID and EUI64, which the
+        // LUN kept): its old LUN (Windows 2000 did not find a new LUN behind
+        // the gap the namespace left); any other one, a namespace created
+        // again under the same number included: the next LUN, never one
+        // another namespace had (all namespaces show the same INQUIRY data)
         for (l = 0; l < DevExt->LunCount; l++) {
             if (DevExt->Luns[l].NamespaceId == 0 && DevExt->Luns[l].GoneNsid == nsids[i] &&
-                DevExt->Luns[l].GoneSize == ((PNVME_IDENTIFY_NAMESPACE)buffer)->NamespaceSize) {
+                NvmeSameNamespaceData(&DevExt->Luns[l], (PNVME_IDENTIFY_NAMESPACE)buffer)) {
                 break;
             }
         }
@@ -1171,7 +1334,7 @@ BOOLEAN NvmeHotPlugNamespaces(IN PHW_DEVICE_EXTENSION DevExt)
         }
         if (NvmeAddNamespaceData(DevExt, nsids[i], (PNVME_IDENTIFY_NAMESPACE)buffer, l)) {
 #ifdef NVMENT_DBG
-            ScsiDebugPrint(0, "NVMENT: NSID %u arrived (LUN %u)\n", nsids[i], l);
+            ScsiDebugPrint(0, "RDC NVMe driver for Windows: NSID %u arrived (LUN %u)\n", nsids[i], l);
 #endif
             changed = TRUE;
         }
@@ -1198,7 +1361,7 @@ BOOLEAN NvmeIdentifyEx(
     // Store PRP page index in SRB extension so we can free it on completion
     if (!Srb->SrbExtension) {
 #ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: NvmeIdentifyEx - SRB has no extension\n");
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeIdentifyEx - SRB has no extension\n");
 #endif
         return FALSE;
     }
@@ -1208,7 +1371,7 @@ BOOLEAN NvmeIdentifyEx(
     prpPageIndex = AllocatePrpListPage(DevExt);
     if (prpPageIndex == 0xFF) {
 #ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: NvmeIdentifyEx - Failed to allocate PRP page\n");
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeIdentifyEx - Failed to allocate PRP page\n");
 #endif
         return FALSE;
     }
@@ -1230,7 +1393,7 @@ BOOLEAN NvmeIdentifyEx(
     cmd.CDW10 = CNS;
 
 #ifdef NVMENT_DBG_CMD
-    ScsiDebugPrint(0, "NVMENT: NvmeIdentifyEx - CDW0=%08X (OPC=%02X CID=%04X) NSID=%08X PRP1=%08X%08X CDW10=%08X\n",
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeIdentifyEx - CDW0=%08X (OPC=%02X CID=%04X) NSID=%08X PRP1=%08X%08X CDW10=%08X\n",
                    cmd.CDW0.AsUlong, cmd.CDW0.Fields.Opcode, cmd.CDW0.Fields.CommandId,
                    cmd.NSID, (ULONG)(cmd.PRP1 >> 32), (ULONG)(cmd.PRP1 & 0xFFFFFFFF),
                    cmd.CDW10);
@@ -1267,7 +1430,7 @@ BOOLEAN NvmeGetLogPage(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Sr
     // Store PRP page index in SRB extension so we can free it on completion
     if (!Srb->SrbExtension) {
 #ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: NvmeGetLogPage - SRB has no extension\n");
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeGetLogPage - SRB has no extension\n");
 #endif
         return FALSE;
     }
@@ -1277,7 +1440,7 @@ BOOLEAN NvmeGetLogPage(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Sr
     prpPageIndex = AllocatePrpListPage(DevExt);
     if (prpPageIndex == 0xFF) {
 #ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: NvmeGetLogPage - Failed to allocate PRP page\n");
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeGetLogPage - Failed to allocate PRP page\n");
 #endif
         return FALSE;
     }
@@ -1303,7 +1466,7 @@ BOOLEAN NvmeGetLogPage(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Sr
     cmd.CDW10 = (LogPageId & 0xFF) | ((numdl & 0xFFFF) << 16);
 
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: NvmeGetLogPage - LID=0x%02X PRP=%u Phys=%08X%08X\n",
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeGetLogPage - LID=0x%02X PRP=%u Phys=%08X%08X\n",
                    LogPageId, prpPageIndex, (ULONG)(cmd.PRP1 >> 32), (ULONG)(cmd.PRP1));
 #endif
 
@@ -1343,7 +1506,7 @@ BOOLEAN NvmeGetLogPageEx(
     // Store PRP page index in SRB extension so we can free it on completion
     if (!Srb->SrbExtension) {
 #ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: NvmeGetLogPageEx - SRB has no extension\n");
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeGetLogPageEx - SRB has no extension\n");
 #endif
         return FALSE;
     }
@@ -1353,7 +1516,7 @@ BOOLEAN NvmeGetLogPageEx(
     prpPageIndex = AllocatePrpListPage(DevExt);
     if (prpPageIndex == 0xFF) {
 #ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: NvmeGetLogPageEx - Failed to allocate PRP page\n");
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeGetLogPageEx - Failed to allocate PRP page\n");
 #endif
         return FALSE;
     }
@@ -1385,7 +1548,7 @@ BOOLEAN NvmeGetLogPageEx(
     cmd.CDW10 = (LogPageId & 0xFF) | ((numdl & 0xFFFF) << 16);
 
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: NvmeGetLogPageEx - LID=0x%02X NSID=%08X CID=%04X NUMDL=%u PRP=%u Phys=%08X%08X\n",
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeGetLogPageEx - LID=0x%02X NSID=%08X CID=%04X NUMDL=%u PRP=%u Phys=%08X%08X\n",
                    LogPageId, NamespaceId, CommandId, numdl, prpPageIndex, (ULONG)(cmd.PRP1 >> 32), (ULONG)(cmd.PRP1));
 #endif
 
@@ -1543,6 +1706,153 @@ static BOOLEAN NvmeIsTrimPattern(IN PHW_DEVICE_EXTENSION DevExt, IN PUCHAR Data,
     return TRUE;
 }
 
+//
+// NvmePrpRun - TRUE when the Want bytes of the buffer from data offset
+// Offset are one physical run that starts at Phys, Len of them the run
+// ScsiPort reported there: what one PRP entry describes. A run ScsiPort
+// reports in pieces counts when each piece continues the last. Every entry
+// after the first must also start a page (PageStart).
+//
+static BOOLEAN NvmePrpRun(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb, IN ULONG Offset,
+                          IN PHYSICAL_ADDRESS Phys, IN ULONG Len, IN ULONG Want, IN BOOLEAN PageStart)
+{
+    PHYSICAL_ADDRESS next;
+    ULONG more;
+
+    if (PageStart && (Phys.QuadPart & NVME_PAGE_MASK) != 0) {
+        return FALSE;
+    }
+    while (Len < Want) {
+        more = Want - Len;
+        next = ScsiPortGetPhysicalAddress(DevExt, Srb, (PUCHAR)Srb->DataBuffer + Offset + Len, &more);
+        if (next.QuadPart == 0 || more == 0 || next.QuadPart != Phys.QuadPart + Len) {
+            return FALSE;
+        }
+        Len += more;
+    }
+    return TRUE;
+}
+
+#ifdef NVMENT_W9X
+//
+// NvmeLinearMatches9x - TRUE when the buffer's linear addresses, DataBuffer
+// on, are the memory ScsiPort's physical runs describe, byte for byte: only
+// then can the bounce buffer copy DataBuffer as one linear buffer. Not so
+// for a request with a logical scatter/gather list, whose DataBuffer is its
+// first piece alone, nor for a page that is not present. Walked a step at a
+// time, each step ending where ScsiPort's run or the linear page ends, so
+// that both are contiguous within it and equal at its start means equal
+// throughout.
+//
+static BOOLEAN NvmeLinearMatches9x(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb)
+{
+    ULONG total = Srb->DataTransferLength;
+    ULONG off = 0;
+    ULONG run, step, lin, pte;
+    PHYSICAL_ADDRESS pa;
+
+    while (off < total) {
+        lin = (ULONG)(ULONG_PTR)Srb->DataBuffer + off;
+        run = total - off;
+        pa = ScsiPortGetPhysicalAddress(DevExt, Srb, (PUCHAR)Srb->DataBuffer + off, &run);
+        if (pa.QuadPart == 0 || run == 0) {
+            return FALSE;
+        }
+        pte = 0;
+        if (NvmeCopyPageTable(lin >> NVMENT_X86_PAGE_SHIFT, 1, &pte, 0) == 0 || (pte & NVMENT_X86_PTE_PRESENT) == 0) {
+            return FALSE;
+        }
+        if ((ULONGLONG)((pte & ~NVMENT_X86_PAGE_MASK) | (lin & NVMENT_X86_PAGE_MASK)) != (ULONGLONG)pa.QuadPart) {
+            return FALSE;
+        }
+        step = (NVMENT_X86_PAGE_MASK + 1) - (lin & NVMENT_X86_PAGE_MASK);
+        if (step > run) {
+            step = run;
+        }
+        if (step > total - off) {
+            step = total - off;
+        }
+        off += step;
+    }
+    return TRUE;
+}
+
+//
+// NvmeBounce9x - The data through the bounce buffer: for a buffer that is
+// not dword aligned (a PRP entry takes dword-aligned addresses only, NVMe
+// 1.4, 4.3, and SCSIPORT.PDR does not keep to the AlignmentMask), or whose
+// physical runs change inside a page. Only where the buffer fits (128 KB)
+// and is the linear memory ScsiPort describes (NvmeLinearMatches9x); any
+// other such request fails, since no PRP list can describe it. One such
+// request at a time; another one waits (busy, retried).
+//
+static int NvmeBounce9x(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb, IN PNVME_COMMAND Cmd,
+                        IN PNVME_LUN Lun, IN BOOLEAN IsWrite)
+{
+    PNVME_SRB_EXTENSION srbExt = (PNVME_SRB_EXTENSION)Srb->SrbExtension;
+    ULONG pages = (Srb->DataTransferLength + NVME_PAGE_SIZE - 1) >> NVME_PAGE_SHIFT;
+
+    if (DevExt->XBounce == NULL || Srb->DataTransferLength > (NVMENT_XBOUNCE_PAGES << NVME_PAGE_SHIFT)) {
+        DevExt->RejectedRequests++;
+        Lun->NonTaggedInFlight = NULL;
+        ScsiError(DevExt, Srb, SRB_STATUS_INVALID_REQUEST);
+        return -1;
+    }
+    if (DevExt->XBounceSrb != NULL) {
+        Lun->NonTaggedInFlight = NULL;
+        return 0;
+    }
+    if (!NvmeLinearMatches9x(DevExt, Srb)) {
+#ifdef NVMENT_DBG
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: buffer %p (%u bytes) is not the linear memory of its runs - refused\n",
+                       Srb->DataBuffer, Srb->DataTransferLength);
+#endif
+        DevExt->RejectedRequests++;
+        Lun->NonTaggedInFlight = NULL;
+        ScsiError(DevExt, Srb, SRB_STATUS_INVALID_REQUEST);
+        return -1;
+    }
+    DevExt->XBounceSrb = Srb;
+    srbExt->Bounced = 1;
+    if (IsWrite) {
+        memcpy(DevExt->XBounce, Srb->DataBuffer, Srb->DataTransferLength);
+    }
+    Cmd->PRP1 = DevExt->XBouncePage[0];
+    if (pages <= 1) {
+        Cmd->PRP2 = 0;
+    } else if (pages == 2) {
+        Cmd->PRP2 = DevExt->XBouncePage[1];
+    } else {
+        Cmd->PRP2 = DevExt->XBounceListPhys;
+    }
+    return 1;
+}
+#endif
+
+//
+// NvmePrpMisfit - A buffer no PRP list can describe: through the bounce
+// buffer on 9x, where it may fit; a failed request otherwise, never a PRP
+// list that names other memory
+//
+static int NvmePrpMisfit(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb, IN PNVME_COMMAND Cmd,
+                         IN PNVME_LUN Lun, IN BOOLEAN IsWrite)
+{
+#ifdef NVMENT_W9X
+    return NvmeBounce9x(DevExt, Srb, Cmd, Lun, IsWrite);
+#else
+    (void)Cmd;
+    (void)IsWrite;
+#ifdef NVMENT_DBG
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: buffer %p (%u bytes): physical runs a PRP list cannot describe - refused\n",
+                   Srb->DataBuffer, Srb->DataTransferLength);
+#endif
+    DevExt->RejectedRequests++;
+    Lun->NonTaggedInFlight = NULL;
+    ScsiError(DevExt, Srb, SRB_STATUS_INVALID_REQUEST);
+    return -1;
+#endif
+}
+
 int NvmeBuildReadWriteCommand(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb, IN PNVME_COMMAND Cmd, IN USHORT CommandId)
 {
     PNVME_LUN lun = &DevExt->Luns[NVME_LUN_INDEX(Srb)];
@@ -1571,13 +1881,18 @@ int NvmeBuildReadWriteCommand(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_B
     srbExt->Bounced = 0;
 
     ScsiGetLbaCount(Srb, &lba, &numBlocks, &isWrite, &fua);
+    // A successful write may have to survive a controller reset before the
+    // filesystem sends its next flush. Keep acknowledged data on media.
+    if (isWrite && DevExt->HpWriteThrough && DevExt->VwcPresent) {
+        fua = TRUE;
+    }
 
     // validate against buffer size
     if (numBlocks > (Srb->DataTransferLength >> lun->BlockShift)) {
-        ScsiDebugPrint(0, "NVMENT: Transfer size in blocks %u exceeds buffer size %u - rejecting\n",
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: Transfer size in blocks %u exceeds buffer size %u - rejecting\n",
                        numBlocks, Srb->DataTransferLength);
 #ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: Transfer size in blocks %u exceeds buffer size %u - rejecting\n",
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: Transfer size in blocks %u exceeds buffer size %u - rejecting\n",
                        numBlocks, Srb->DataTransferLength);
 #endif
         DevExt->RejectedRequests++;
@@ -1587,10 +1902,10 @@ int NvmeBuildReadWriteCommand(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_B
     }
     // Validate transfer size against MDTS
     if (numBlocks > (DevExt->MaxTransferSizeBytes >> lun->BlockShift)) {
-        ScsiDebugPrint(0, "NVMENT: Transfer size in blocks %u exceeds MDTS limit %u - rejecting\n",
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: Transfer size in blocks %u exceeds MDTS limit %u - rejecting\n",
                        numBlocks, DevExt->MaxTransferSizeBytes);
 #ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: Transfer size in blocks %u exceeds MDTS limit %u - rejecting\n",
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: Transfer size in blocks %u exceeds MDTS limit %u - rejecting\n",
                        numBlocks, DevExt->MaxTransferSizeBytes);
 #endif
         DevExt->RejectedRequests++;
@@ -1629,7 +1944,7 @@ int NvmeBuildReadWriteCommand(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_B
     // Print statistics every 10000 requests
     // Note: QDepth tracking removed (always 0) since we no longer store SRBs
     if ((DevExt->TotalRequests % 10000) == 0) {
-        ScsiDebugPrint(0, "NVMENT: Stats - Reqs=%u R=%u W=%u BytesR=%I64u BytesW=%I64u MaxR=%u MaxW=%u PRP=%u/%u Rejected=%u\n",
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: Stats - Reqs=%u R=%u W=%u BytesR=%I64u BytesW=%I64u MaxR=%u MaxW=%u PRP=%u/%u Rejected=%u\n",
                        DevExt->TotalRequests,
                        DevExt->TotalReads,
                        DevExt->TotalWrites,
@@ -1647,7 +1962,7 @@ int NvmeBuildReadWriteCommand(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_B
     // length becomes a Dataset Management deallocate of its blocks. The
     // range goes in a PRP list page; the caller's buffer is not touched.
     // Without DSM the write goes to the medium and is counted.
-    if (isWrite && DevExt->TrimEnable && numBlocks != 0 &&
+    if (isWrite && DevExt->TrimEnable && !DevExt->HpWriteThrough && !srbExt->HpReplayWrite && numBlocks != 0 &&
         NvmeIsTrimPattern(DevExt, (PUCHAR)Srb->DataBuffer, numBlocks << lun->BlockShift)) {
         if (DevExt->Oncs & NVME_ONCS_DSM) {
             PULONG range;
@@ -1719,33 +2034,17 @@ int NvmeBuildReadWriteCommand(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_B
 #ifdef NVMENT_W9X
     // A buffer that is not dword aligned goes through the bounce buffer:
     // a PRP entry takes dword-aligned addresses only (NVMe 1.4, 4.3), and
-    // SCSIPORT.PDR does not keep to the AlignmentMask. One such request
-    // at a time; another one waits (busy, retried).
-    if (((ULONG_PTR)Srb->DataBuffer & 3) != 0 && DevExt->XBounce != NULL &&
-        Srb->DataTransferLength <= (NVMENT_XBOUNCE_PAGES << NVME_PAGE_SHIFT)) {
-        ULONG pages = (Srb->DataTransferLength + NVME_PAGE_SIZE - 1) >> NVME_PAGE_SHIFT;
-        if (DevExt->XBounceSrb != NULL) {
-            lun->NonTaggedInFlight = NULL;
-            return 0;
-        }
-        DevExt->XBounceSrb = Srb;
-        srbExt->Bounced = 1;
-        if (isWrite) {
-            memcpy(DevExt->XBounce, Srb->DataBuffer, Srb->DataTransferLength);
-        }
-        Cmd->PRP1 = DevExt->XBouncePage[0];
-        if (pages <= 1) {
-            Cmd->PRP2 = 0;
-        } else if (pages == 2) {
-            Cmd->PRP2 = DevExt->XBouncePage[1];
-        } else {
-            Cmd->PRP2 = DevExt->XBounceListPhys;
-        }
-        return 1;
+    // SCSIPORT.PDR does not keep to the AlignmentMask
+    if (((ULONG_PTR)Srb->DataBuffer & 3) != 0) {
+        return NvmeBounce9x(DevExt, Srb, Cmd, lun, isWrite);
     }
 #endif
 
-    // Normal read/write path - build PRPs
+    // Normal read/write path - build PRPs. Every PRP entry after the first
+    // describes a page from its start, so the buffer's physical runs may
+    // change only where its data crosses a page boundary (NvmePrpRun). A
+    // buffer whose runs change inside a page (a scatter/gather list whose
+    // pieces are not whole pages) goes to NvmePrpMisfit.
     // Get physical address of data buffer
     length = Srb->DataTransferLength;
     physAddr = ScsiPortGetPhysicalAddress(DevExt, Srb, Srb->DataBuffer, &length);
@@ -1757,7 +2056,7 @@ int NvmeBuildReadWriteCommand(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_B
     }
 
 #ifdef NVMENT_DBG_CMD
-    ScsiDebugPrint(0, "NVMENT: NvmeBuildReadWriteCommand - DataBuffer=%p TransferLen=%u PhysAddr=%08X%08X ReturnedLen=%u\n",
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeBuildReadWriteCommand - DataBuffer=%p TransferLen=%u PhysAddr=%08X%08X ReturnedLen=%u\n",
                    Srb->DataBuffer, Srb->DataTransferLength,
                    (ULONG)(physAddr.QuadPart >> 32), (ULONG)(physAddr.QuadPart & 0xFFFFFFFF),
                    length);
@@ -1771,12 +2070,18 @@ int NvmeBuildReadWriteCommand(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_B
     // Calculate how many bytes fit in the first page
     firstPageBytes = NVME_PAGE_SIZE - offsetInPage;
 
+    // The first page: one run to its end, or to the end of the transfer
+    if (!NvmePrpRun(DevExt, Srb, 0, physAddr, length,
+                    Srb->DataTransferLength < firstPageBytes ? Srb->DataTransferLength : firstPageBytes, FALSE)) {
+        return NvmePrpMisfit(DevExt, Srb, Cmd, lun, isWrite);
+    }
+
     // Determine if we need PRP2 or a PRP list
     if (Srb->DataTransferLength <= firstPageBytes) {
         // Transfer fits in one page
         Cmd->PRP2 = 0;
 #ifdef NVMENT_DBG_CMD
-        ScsiDebugPrint(0, "NVMENT: NvmeBuildReadWriteCommand - Single page transfer, PRP2=0\n");
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeBuildReadWriteCommand - Single page transfer, PRP2=0\n");
 #endif
     } else if (Srb->DataTransferLength <= (firstPageBytes + NVME_PAGE_SIZE)) {
         // Transfer spans exactly 2 pages, use PRP2 directly
@@ -1789,9 +2094,13 @@ int NvmeBuildReadWriteCommand(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_B
             ScsiError(DevExt, Srb, SRB_STATUS_INVALID_REQUEST);
             return -1;
         }
+        if (!NvmePrpRun(DevExt, Srb, firstPageBytes, physAddr2, length,
+                        Srb->DataTransferLength - firstPageBytes, TRUE)) {
+            return NvmePrpMisfit(DevExt, Srb, Cmd, lun, isWrite);
+        }
 
 #ifdef NVMENT_DBG_CMD
-        ScsiDebugPrint(0, "NVMENT: NvmeBuildReadWriteCommand - Two page transfer: PhysAddr2=%08X%08X\n",
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeBuildReadWriteCommand - Two page transfer: PhysAddr2=%08X%08X\n",
                        (ULONG)(physAddr2.QuadPart >> 32), (ULONG)(physAddr2.QuadPart & 0xFFFFFFFF));
 #endif
         Cmd->PRP2 = physAddr2.QuadPart;
@@ -1800,7 +2109,7 @@ int NvmeBuildReadWriteCommand(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_B
         prpListPage = AllocatePrpListPage(DevExt);
         if (prpListPage == 0xFF) {
             // No PRP list pages available - this shouldn't happen if we sized correctly
-            ScsiDebugPrint(0, "NVMENT: No PRP list pages available %d/%d!\n", DevExt->CurrentPrpListPagesUsed, DevExt->SgListPages);
+            ScsiDebugPrint(0, "RDC NVMe driver for Windows: No PRP list pages available %d/%d!\n", DevExt->CurrentPrpListPagesUsed, DevExt->SgListPages);
             Cmd->PRP2 = 0;
             DevExt->RejectedRequests++;
             lun->NonTaggedInFlight = NULL;
@@ -1833,6 +2142,12 @@ int NvmeBuildReadWriteCommand(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_B
                 ScsiError(DevExt, Srb, SRB_STATUS_INVALID_REQUEST);
                 return -1;
             }
+            if (!NvmePrpRun(DevExt, Srb, currentOffset, physAddr2, length,
+                            remainingBytes < NVME_PAGE_SIZE ? remainingBytes : NVME_PAGE_SIZE, TRUE)) {
+                FreePrpListPage(DevExt, prpListPage);
+                srbExt->PrpListPage = 0xFF;
+                return NvmePrpMisfit(DevExt, Srb, Cmd, lun, isWrite);
+            }
 
             prpList[prpIndex] = physAddr2.QuadPart;
             prpIndex++;
@@ -1848,7 +2163,7 @@ int NvmeBuildReadWriteCommand(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_B
         numPrpEntries = prpIndex;
 
 #ifdef NVMENT_DBG_CMD
-        ScsiDebugPrint(0, "NVMENT: NvmeBuildReadWriteCommand - PRP list: page=%u entries=%u listPhys=%08X%08X\n",
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeBuildReadWriteCommand - PRP list: page=%u entries=%u listPhys=%08X%08X\n",
                        prpListPage, numPrpEntries,
                        (ULONG)(prpListPhys.QuadPart >> 32), (ULONG)(prpListPhys.QuadPart & 0xFFFFFFFF));
 #endif
@@ -1875,180 +2190,63 @@ VOID NvmePowerDown(IN PHW_DEVICE_EXTENSION DevExt)
 {
     ULONG wait = 0;
 
+    NvmeFailHeldRequests(DevExt, SRB_STATUS_BUS_RESET);
     if (DevExt->Stopped) return;
-    while ((DevExt->CurrentQueueDepth != 0) && wait++ < 3000000) {
-        if (NvmeReadReg32(DevExt, NVME_REG_CSTS) == 0xFFFFFFFF) break;   // gone: nothing completes
+    while (DevExt->CurrentQueueDepth != 0 && wait++ < 3000000) {
+        if (NvmeReadReg32(DevExt, NVME_REG_CSTS) == 0xFFFFFFFF) break;
         NvmeProcessIoCompletion(DevExt);
         NvmeProcessAdminCompletion(DevExt);
         ScsiPortStallExecution(10);
     }
-    NvmeFullPower(DevExt);
-    NvmeShutdownController(DevExt);
+    if (NvmeShutdownController(DevExt)) {
+        NvmeFailIssuedRequests(DevExt, SRB_STATUS_BUS_RESET);
+    } else {
+        NvmeBeginRecovery(DevExt);
+    }
 }
 
-VOID NvmeShutdownController(IN PHW_DEVICE_EXTENSION DevExt)
+// Normal shutdown commits the controller's cache. Leave CC.EN alone if the
+// link disappears again or the controller needs another recovery tick.
+static BOOLEAN NvmePreserveCache(IN PHW_DEVICE_EXTENSION DevExt, IN BOOLEAN Recovery)
 {
-    ULONG cc, csts;
-    ULONG timeoutMs = 5000;  // 5 second timeout
-    ULONG elapsed = 0;
-    ULONG shutdownStatus;
+    ULONG csts = NvmeReadReg32(DevExt, NVME_REG_CSTS);
+    ULONG cc = NvmeReadReg32(DevExt, NVME_REG_CC);
+    ULONG timeout = 5000;
 
-#ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: NvmeShutdownController - starting shutdown sequence\n");
-#endif
+    if (csts == 0xFFFFFFFF || cc == 0xFFFFFFFF) return FALSE;
+    if (!(cc & NVME_CC_ENABLE) || (csts & NVME_CSTS_CFS)) return TRUE;
+    if ((cc & NVME_CC_SHN_MASK) != NVME_CC_SHN_NORMAL) {
+        NvmeWriteReg32(DevExt, NVME_REG_CC, (cc & ~NVME_CC_SHN_MASK) | NVME_CC_SHN_NORMAL);
+    }
+    if (Recovery && DevExt->HpSettingUp && !DevExt->DumpMode && !DevExt->HpCacheWaiting) {
+        DevExt->HpCacheStartedUsec = DevExt->HpRecoveryUsec;
+        DevExt->HpCacheWaiting = TRUE;
+    }
+    for (;;) {
+        csts = NvmeReadReg32(DevExt, NVME_REG_CSTS);
+        if (csts == 0xFFFFFFFF) return FALSE;
+        if ((csts & NVME_CSTS_SHST_MASK) == NVME_CSTS_SHST_COMPLETE) return TRUE;
+        if (Recovery && DevExt->HpTimerSetup) {
+            return (BOOLEAN)(DevExt->HpRecoveryUsec - DevExt->HpCacheStartedUsec >=
+                             NVMENT_HOTPLUG_CACHE_USEC);
+        }
+        if (timeout-- == 0 || !NvmeSetupStall(DevExt, 1000)) return FALSE;
+    }
+}
 
-    // First, mask all interrupts to prevent interrupt storms during shutdown
+BOOLEAN NvmeShutdownController(IN PHW_DEVICE_EXTENSION DevExt)
+{
+    if (DevExt->Replaced || (DevExt->HpOffline && !DevExt->HpRecovering)) return TRUE;
+    if (!DevExt->Stopped && DevExt->HpIssued == NULL && !DevExt->AerLogInFlight) NvmeFullPower(DevExt);
     NvmeWriteReg32(DevExt, NVME_REG_INTMS, 0xFFFFFFFF);
-#ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: NvmeShutdownController - masked all interrupts\n");
-#endif
-
-    // Check if controller is even enabled before trying to delete queues
-    // (all ones: powered off or gone, nothing to wait for)
-    csts = NvmeReadReg32(DevExt, NVME_REG_CSTS);
-    if (csts == 0xFFFFFFFF || !(csts & NVME_CSTS_RDY)) {
-#ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: NvmeShutdownController - controller not ready, skipping queue deletion\n");
-#endif
-        // Controller is already disabled, just clean up state and return
-        goto cleanup_state;
-    }
-
-    // Steps 1 and 2: delete the I/O submission queues, then their
-    // completion queues (a CQ goes after the SQs that use it)
-    if (DevExt->InitComplete) {
-        ULONG pass, i;
-
-        for (pass = 0; pass < 2; pass++) {
-            for (i = DevExt->IoQueueCount; i-- > 0; ) {
-                PNVME_QUEUE q = NvmeIoQueue(DevExt, i);
-                NVME_COMMAND cmd;
-
-                if (q->SubmissionQueue == NULL || q->CompletionQueue == NULL) {
-                    continue;
-                }
-                memset(&cmd, 0, sizeof(NVME_COMMAND));
-                cmd.CDW0.Fields.Opcode = (UCHAR)(pass == 0 ? NVME_ADMIN_DELETE_SQ : NVME_ADMIN_DELETE_CQ);
-                cmd.CDW0.Fields.CommandId = (USHORT)(pass == 0 ? ADMIN_CID_SHUTDOWN_DELETE_SQ : ADMIN_CID_SHUTDOWN_DELETE_CQ);
-                cmd.CDW10 = q->QueueId;
-
-#ifdef NVMENT_DBG
-                ScsiDebugPrint(0, "NVMENT: Deleting I/O %s Queue %u\n", pass == 0 ? "Submission" : "Completion",
-                               (ULONG)q->QueueId);
-#endif
-                NvmeSubmitAdminCommand(DevExt, &cmd);
-
-                // Poll for completion (simple polling, no interrupt), 1 second at most
-                timeoutMs = 1000;
-                elapsed = 0;
-                while (elapsed < timeoutMs) {
-                    if (NvmeProcessAdminCompletion(DevExt)) {
-                        break;
-                    }
-                    ScsiPortStallExecution(1000);  // 1 millisecond
-                    elapsed++;
-                }
-            }
-        }
-    }
-
-    // Step 3: Issue shutdown notification
-    cc = NvmeReadReg32(DevExt, NVME_REG_CC);
-
-    // Clear existing shutdown bits and set normal shutdown
-    cc = (cc & ~NVME_CC_SHN_MASK) | NVME_CC_SHN_NORMAL;
-    NvmeWriteReg32(DevExt, NVME_REG_CC, cc);
-
-#ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: Shutdown notification sent, waiting for completion\n");
-#endif
-
-    // Step 4: Wait for shutdown to complete (CSTS.SHST = 10b)
-    timeoutMs = 5000; // 5 second timeout
-    elapsed = 0;
-    while (elapsed < timeoutMs) {
-        csts = NvmeReadReg32(DevExt, NVME_REG_CSTS);
-        shutdownStatus = csts & NVME_CSTS_SHST_MASK;
-
-        if (shutdownStatus == NVME_CSTS_SHST_COMPLETE) {
-#ifdef NVMENT_DBG
-            ScsiDebugPrint(0, "NVMENT: Shutdown complete\n");
-#endif
-            break;
-        }
-        ScsiPortStallExecution(1000); // 1 millisecond
-        elapsed++;
-    }
-
-    if (elapsed >= timeoutMs) {
-        ScsiDebugPrint(0, "NVMENT: WARNING - Shutdown timeout, CSTS=0x%08X\n", csts);
-        // Controller may not be in a clean state, but we must continue shutdown
-    }
-
-    // Step 6: Disable the controller (CC.EN = 0)
-    cc = NvmeReadReg32(DevExt, NVME_REG_CC);
-    cc &= ~NVME_CC_ENABLE;
-    NvmeWriteReg32(DevExt, NVME_REG_CC, cc);
-
-#ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: Controller disabled\n");
-#endif
-
-    // Step 7: Wait for controller to become not ready (CSTS.RDY = 0)
-    // This is critical - controller must be fully stopped before driver unload
-    if (!NvmeWaitForReady(DevExt, FALSE)) {
-        csts = NvmeReadReg32(DevExt, NVME_REG_CSTS);
-        ScsiDebugPrint(0, "NVMENT: WARNING - Controller failed to clear RDY bit, CSTS=0x%08X\n", csts);
-        // Continue anyway - we've done what we can
-    }
-#ifdef NVMENT_DBG
-    else {
-        ScsiDebugPrint(0, "NVMENT: Controller RDY bit cleared\n");
-    }
-#endif
-
-    // Step 5 (Moved): Clear admin queue hardware registers AFTER disabling controller
-    // This ensures the controller doesn't try to access stale queue pointers during shutdown
-#ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: Clearing admin queue registers\n");
-#endif
-
-    NvmeWriteReg32(DevExt, NVME_REG_AQA, 0);
-    NvmeWriteReg64(DevExt, NVME_REG_ASQ, 0);
-    NvmeWriteReg64(DevExt, NVME_REG_ACQ, 0);
-
-cleanup_state:
-    // Step 8: Reset queue software state to match hardware reset state
-    // When controller is disabled (CC.EN=0), hardware resets doorbell registers to 0
-    // We must reset our software state to match, otherwise re-initialization will fail
-#ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: Resetting queue state\n");
-#endif
-
-    // Reset Admin Queue state
-    DevExt->AdminQueue.SubmissionQueueHead = 0;
-    DevExt->AdminQueue.SubmissionQueueTail = 0;
-    // Reset CQ head to QueueSize to re-establish phase bit as 1 for next init
-    DevExt->AdminQueue.CompletionQueueHead = DevExt->AdminQueue.QueueSize;
-    DevExt->AdminQueue.CompletionQueueTail = 0;
-
-    // Reset I/O queue state (CQ heads to QueueSize: phase 1 for the next init)
-    NvmeResetIoQueues(DevExt, FALSE);
-
-    // Clear init state; the next request (or ScsiRestartAdapter / POWER_UP) sets it up again
+    if (DevExt->HpPortStopped) DevExt->HpSetupUsec = NVMENT_PORT_SHUTDOWN_USEC;
+    NvmePreserveCache(DevExt, FALSE);
+    if (DevExt->HpPortStopped) DevExt->HpSetupUsec = NVMENT_HOTPLUG_SETUP_USEC;
+    if (!NvmeSanitizeController(DevExt)) return FALSE;
     DevExt->InitComplete = FALSE;
     DevExt->Stopped = TRUE;
     DevExt->PowerState = 0;
-    {
-        ULONG l;
-        for (l = 0; l < NVMENT_MAX_LUNS; l++) {
-            DevExt->Luns[l].NonTaggedInFlight = NULL;
-        }
-    }
-
-#ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: Shutdown sequence complete\n");
-#endif
+    return TRUE;
 }
 
 //
@@ -2061,7 +2259,7 @@ BOOLEAN NvmeSanitizeController(IN PHW_DEVICE_EXTENSION DevExt)
     int retryCount;
 
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: NvmeSanitizeController called\n");
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeSanitizeController called\n");
 #endif
 
     //
@@ -2073,7 +2271,7 @@ BOOLEAN NvmeSanitizeController(IN PHW_DEVICE_EXTENSION DevExt)
     // Step 1: MASK ALL INTERRUPTS IMMEDIATELY to stop any interrupt storm
     // This is critical - do this BEFORE reading any other registers or state
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: NvmeSanitizeController - masking all interrupts\n");
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeSanitizeController - masking all interrupts\n");
 #endif
     NvmeWriteReg32(DevExt, NVME_REG_INTMS, 0xFFFFFFFF);  // Mask all 32 interrupt vectors
 
@@ -2081,56 +2279,61 @@ BOOLEAN NvmeSanitizeController(IN PHW_DEVICE_EXTENSION DevExt)
     csts = NvmeReadReg32(DevExt, NVME_REG_CSTS);
     cc = NvmeReadReg32(DevExt, NVME_REG_CC);
 
+    // All ones: the controller is gone (pulled, its link down); nothing
+    // below can succeed, and the waits would take 30 s
+    if (csts == 0xFFFFFFFF || cc == 0xFFFFFFFF) {
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: NvmeSanitizeController - controller state before reset: CC=%08X CSTS=%08X\n", cc, csts);
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeSanitizeController - registers read all ones, controller gone\n");
+#endif
+        return FALSE;
+    }
+
+#ifdef NVMENT_DBG
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeSanitizeController - controller state before reset: CC=%08X CSTS=%08X\n", cc, csts);
     if (csts & NVME_CSTS_RDY) {
-        ScsiDebugPrint(0, "NVMENT: NvmeSanitizeController - WARNING: Controller is READY (option ROM left it enabled!)\n");
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeSanitizeController - WARNING: Controller is READY (option ROM left it enabled!)\n");
     }
     if (csts & NVME_CSTS_CFS) {
-        ScsiDebugPrint(0, "NVMENT: NvmeSanitizeController - WARNING: Controller Fatal Status bit set!\n");
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeSanitizeController - WARNING: Controller Fatal Status bit set!\n");
     }
 #endif
 
-    // Step 3: Clear admin queue registers BEFORE disabling controller
-    // This prevents the controller from trying to access stale queue memory
-#ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: NvmeSanitizeController - clearing admin queue registers\n");
-#endif
-    NvmeWriteReg32(DevExt, NVME_REG_AQA, 0);
-    NvmeWriteReg64(DevExt, NVME_REG_ASQ, 0);
-    NvmeWriteReg64(DevExt, NVME_REG_ACQ, 0);
-
     //
-    // Step 4: Force controller disable, regardless of current state
+    // Step 3: Force controller disable, regardless of current state
     // Retry multiple times if needed - the option ROM may have left it in a weird state
     //
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: NvmeSanitizeController - disabling controller\n");
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeSanitizeController - disabling controller\n");
 #endif
     retryCount = 5; // Try up to 5 times with increasing aggression
     while (retryCount > 0) {
         // Clear CC.EN and CC.SHN (shutdown notification) bits
         cc = NvmeReadReg32(DevExt, NVME_REG_CC);
-        cc &= ~(NVME_CC_ENABLE | NVME_CC_SHN_MASK);
-        NvmeWriteReg32(DevExt, NVME_REG_CC, cc);
+        if (cc == 0xFFFFFFFF) return FALSE;
+        if (cc & (NVME_CC_ENABLE | NVME_CC_SHN_MASK)) {
+            NvmeWriteReg32(DevExt, NVME_REG_CC, cc & ~(NVME_CC_ENABLE | NVME_CC_SHN_MASK));
+        }
 
         // Wait for controller to become not ready
         if (NvmeWaitForReady(DevExt, FALSE)) {
 #ifdef NVMENT_DBG
-            ScsiDebugPrint(0, "NVMENT: NvmeSanitizeController - controller disabled successfully\n");
+            ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeSanitizeController - controller disabled successfully\n");
 #endif
             break; // Controller is disabled, proceed
         }
 
 #ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: NvmeSanitizeController - controller disable retry %d/5\n", 6 - retryCount);
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeSanitizeController - controller disable retry %d/5\n", 6 - retryCount);
 #endif
+        if (DevExt->HpSettingUp || NvmeReadReg32(DevExt, NVME_REG_CSTS) == 0xFFFFFFFF) {
+            return FALSE;
+        }
         retryCount--;
 
         // On the last retry, try writing 0 to CC entirely (nuclear option)
         if (retryCount == 1) {
 #ifdef NVMENT_DBG
-            ScsiDebugPrint(0, "NVMENT: NvmeSanitizeController - trying nuclear option: writing 0 to CC\n");
+            ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeSanitizeController - trying nuclear option: writing 0 to CC\n");
 #endif
             NvmeWriteReg32(DevExt, NVME_REG_CC, 0);
             if (NvmeWaitForReady(DevExt, FALSE)) {
@@ -2139,17 +2342,29 @@ BOOLEAN NvmeSanitizeController(IN PHW_DEVICE_EXTENSION DevExt)
         }
     }
 
-    // Step 5: Verify controller is disabled
+    // Step 4: Verify controller is disabled
     csts = NvmeReadReg32(DevExt, NVME_REG_CSTS);
-    if (csts & NVME_CSTS_RDY) {
+    if ((csts & NVME_CSTS_RDY) ||
+        (NvmeReadReg32(DevExt, NVME_REG_CC) & NVME_CC_ENABLE)) {
 #ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: NvmeSanitizeController - FATAL: controller failed to disable after 5 retries, CSTS=%08X\n", csts);
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeSanitizeController - FATAL: controller failed to disable after 5 retries, CSTS=%08X\n", csts);
 #endif
         return FALSE;
     }
 
+    // Step 5: Clear the admin queue registers, now that the controller is
+    // disabled (NVMe 1.4, 3.1.5: the host does not change AQA, ASQ or ACQ
+    // while CC.EN is 1); the disable has stopped every access to the old
+    // queues
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: NvmeSanitizeController - controller is now disabled and clean\n");
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeSanitizeController - clearing admin queue registers\n");
+#endif
+    NvmeWriteReg32(DevExt, NVME_REG_AQA, 0);
+    NvmeWriteReg64(DevExt, NVME_REG_ASQ, 0);
+    NvmeWriteReg64(DevExt, NVME_REG_ACQ, 0);
+
+#ifdef NVMENT_DBG
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeSanitizeController - controller is now disabled and clean\n");
 #endif
 
     // CRITICAL: QEMU's nvme_ctrl_reset() clears INTMS register to 0 during controller disable!
@@ -2157,7 +2372,7 @@ BOOLEAN NvmeSanitizeController(IN PHW_DEVICE_EXTENSION DevExt)
     // QEMU will immediately re-assert the interrupt line.
     // We MUST mask interrupts again after controller reset completes.
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: NvmeSanitizeController - re-masking interrupts after controller reset (QEMU clears INTMS during reset)\n");
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeSanitizeController - re-masking interrupts after controller reset (QEMU clears INTMS during reset)\n");
 #endif
     NvmeWriteReg32(DevExt, NVME_REG_INTMS, 0xFFFFFFFF);
 
@@ -2303,7 +2518,7 @@ static BOOLEAN NvmeAllocateQueues(IN PHW_DEVICE_EXTENSION DevExt)
     DevExt->IoQueue.QueueSizeMask = DevExt->IoQueue.QueueSize - 1;
 
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: NvmeAllocateQueues - %u entries, uncached memory usage: %u / %u bytes\n",
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeAllocateQueues - %u entries, uncached memory usage: %u / %u bytes\n",
                    queueSize, DevExt->UncachedExtensionOffset, DevExt->UncachedExtensionSize);
 #endif
     DevExt->ResourcesAllocated = TRUE;
@@ -2314,11 +2529,130 @@ static BOOLEAN NvmeAllocateQueues(IN PHW_DEVICE_EXTENSION DevExt)
 // NvmeStartController - Enable the (disabled) controller, create the I/O
 // queue pair and find the namespaces. Polled: interrupts stay masked.
 //
+static BOOLEAN NvmeMatchNamespaces(IN PHW_DEVICE_EXTENSION DevExt);
+
+static BOOLEAN NvmeIdentityTextPresent(IN const UCHAR *Text, IN ULONG Length)
+{
+    ULONG i;
+    BOOLEAN present = FALSE;
+    for (i = 0; i < Length; i++) {
+        if (Text[i] == 0) break;
+        if (Text[i] < ' ' || Text[i] > '~') return FALSE;
+        if (Text[i] != ' ') present = TRUE;
+    }
+    // Some controllers NUL-pad these fixed-width fields.
+    for (; i < Length; i++) {
+        if (Text[i] != 0 && Text[i] != ' ') return FALSE;
+    }
+    return present;
+}
+
+static BOOLEAN NvmeControllerIdentityPresent(IN const UCHAR *Serial, IN const UCHAR *Model)
+{
+    return (BOOLEAN)(NvmeIdentityTextPresent(Serial, 20) && NvmeIdentityTextPresent(Model, 40));
+}
+
+static BOOLEAN NvmeRefreshCapabilities(IN PHW_DEVICE_EXTENSION DevExt)
+{
+    ULONGLONG cap = NvmeReadReg64(DevExt, NVME_REG_CAP);
+    ULONG version = NvmeReadReg32(DevExt, NVME_REG_VS);
+    ULONG entries = (ULONG)(cap & NVME_CAP_MQES_MASK) + 1;
+    ULONG stride = 4UL << ((ULONG)(cap >> 32) & 0xF);
+
+    if (version == 0xFFFFFFFF || entries < 2 || cap == ~(ULONGLONG)0) return FALSE;
+    // Allocated ring sizes and the BAR mapping stay fixed across recovery.
+    // Refuse an incompatible endpoint before writing any queue doorbell.
+    if (DevExt->AdminQueue.QueueSize > entries || DevExt->IoQueue.QueueSize > entries ||
+        DevExt->DoorbellStride != stride) {
+        return FALSE;
+    }
+    DevExt->ControllerCapabilities = cap;
+    DevExt->Version = version;
+    DevExt->MaxQueueEntries = (USHORT)(entries > 0xFFFF ? 0xFFFF : entries);
+    return TRUE;
+}
+
+enum {
+    HpStartReady = 1, HpStartIdentify, HpStartNamespaceIds, HpStartNamespaces,
+    HpStartQueues, HpStartCacheFeature, HpStartGetPower, HpStartSetPower,
+    HpStartApst, HpStartHmb, HpStartAer
+};
+
+static BOOLEAN NvmeRejectSetup(IN PHW_DEVICE_EXTENSION DevExt, IN BOOLEAN Replaced)
+{
+    if (!DevExt->IdentityHeld) return FALSE;
+    if (DevExt->DumpMode || DevExt->HpSetupFinal) {
+        DevExt->Replaced = Replaced;
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: recovery identity or capabilities rejected\n");
+    } else {
+        if (!DevExt->HpRecovering) NvmeBeginRecovery(DevExt);
+        if (DevExt->HpSettingUp && DevExt->HpSetupStage) {
+            // An incomplete or mismatching identity may be transient. The
+            // admin rings are intact and no Windows queues have been created.
+            DevExt->HpSetupStage = HpStartIdentify;
+            DevExt->HpSetupYield = TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static BOOLEAN NvmeStartReady(IN PHW_DEVICE_EXTENSION DevExt)
+{
+    ULONG timeoutMs;
+
+    // Wait for controller to become ready: CAP.TO in 500 ms units, at least 5 s
+    timeoutMs = (ULONG)((DevExt->ControllerCapabilities >> NVME_CAP_TO_SHIFT) & 0xFF) * 500;
+    if (timeoutMs < 5000) {
+        timeoutMs = 5000;
+    }
+    for (;;) {
+        ULONG csts = NvmeReadReg32(DevExt, NVME_REG_CSTS);
+        if ((csts & (NVME_CSTS_RDY | NVME_CSTS_CFS)) == NVME_CSTS_RDY) {
+            break;
+        }
+        // The recovery timer samples RDY once per tick instead of polling.
+        if (DevExt->HpTimerSetup) {
+            DevExt->HpSetupYield = (BOOLEAN)(!(csts & NVME_CSTS_CFS));
+            return FALSE;
+        }
+        if ((csts & NVME_CSTS_CFS) || timeoutMs-- == 0 || !NvmeSetupStall(DevExt, 1000)) {
+            DevExt->HpSetupYield = (BOOLEAN)(DevExt->HpSettingUp && !DevExt->DumpMode && !(csts & NVME_CSTS_CFS) &&
+                                              DevExt->HpSetupUsec == 0);
+#ifdef NVMENT_DBG
+            ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeStartController - controller failed to become ready, CSTS=%08X\n",
+                           NvmeReadReg32(DevExt, NVME_REG_CSTS));
+#endif
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
 BOOLEAN NvmeStartController(IN PHW_DEVICE_EXTENSION DevExt)
 {
     ULONG cc, aqa;
-    ULONG timeoutMs;
     NVME_COMMAND cmd;
+
+    // Page 1 holds the candidate controller identity until setup succeeds.
+    // No PRP-pool allocation is allowed before we publish the running state.
+    PNVME_IDENTIFY_CONTROLLER ctrlData =
+        (PNVME_IDENTIFY_CONTROLLER)((PUCHAR)DevExt->UtilityBuffer + NVME_PAGE_SIZE);
+
+    switch (DevExt->HpSetupStage) {
+    case HpStartReady: goto wait_ready;
+    case HpStartIdentify: goto identify;
+    case HpStartNamespaceIds: goto read_nsids;
+    case HpStartNamespaces: goto identify_namespaces;
+    case HpStartQueues: goto create_queues;
+    case HpStartCacheFeature: goto cache_feature;
+    case HpStartGetPower: goto get_power;
+    case HpStartSetPower: goto set_power;
+    case HpStartApst: goto apst;
+    case HpStartHmb: goto hmb;
+    case HpStartAer: goto aer;
+    }
+
+    if (!NvmeRefreshCapabilities(DevExt)) return NvmeRejectSetup(DevExt, FALSE);
 
     // Initialize queue state; start with QueueSize so phase = (QueueSize >> bits) & 1 = 1
     DevExt->AdminQueue.SubmissionQueueHead = 0;
@@ -2353,33 +2687,47 @@ BOOLEAN NvmeStartController(IN PHW_DEVICE_EXTENSION DevExt)
 
     NvmeWriteReg32(DevExt, NVME_REG_CC, cc);
 
-    // Wait for controller to become ready: CAP.TO in 500 ms units, at least 5 s
-    timeoutMs = (ULONG)((DevExt->ControllerCapabilities >> NVME_CAP_TO_SHIFT) & 0xFF) * 500;
-    if (timeoutMs < 5000) {
-        timeoutMs = 5000;
-    }
-    while (!(NvmeReadReg32(DevExt, NVME_REG_CSTS) & NVME_CSTS_RDY)) {
-        if (timeoutMs-- == 0 || (NvmeReadReg32(DevExt, NVME_REG_CSTS) & NVME_CSTS_CFS)) {
-#ifdef NVMENT_DBG
-            ScsiDebugPrint(0, "NVMENT: NvmeStartController - controller failed to become ready, CSTS=%08X\n",
-                           NvmeReadReg32(DevExt, NVME_REG_CSTS));
-#endif
-            return FALSE;
-        }
-        ScsiPortStallExecution(1000);
-    }
-
-    // Interrupts stay masked (INTMS) while we poll; HwInitialize/NvmeReinitialize unmask
+wait_ready:
+    DevExt->HpSetupStage = HpStartReady;
+    if (!NvmeStartReady(DevExt)) return FALSE;
     NvmeWriteReg32(DevExt, NVME_REG_INTMS, 0xFFFFFFFF);
 
-    if (!NvmeCreateIoQueues(DevExt) ||
-        !NvmeIdentifyController(DevExt) || !NvmeIdentifyNamespace(DevExt)) {
-#ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: NvmeStartController - init sequence failed\n");
-#endif
-        return FALSE;
+identify:
+    DevExt->HpSetupStage = HpStartIdentify;
+    if (!NvmeIdentifyInto(DevExt, 0, NVME_CNS_CONTROLLER, ctrlData,
+                         GetPrpListPagePhysical(DevExt, 1), NVMENT_ADMIN_TIMEOUT_MS)) return FALSE;
+    if (!NvmeHasBytes((const UCHAR *)ctrlData, sizeof(*ctrlData))) return NvmeRejectSetup(DevExt, FALSE);
+    if (DevExt->IdentityHeld) {
+        if (!NvmeControllerIdentityPresent(DevExt->ControllerSerialNumber, DevExt->ControllerModelNumber) ||
+            !NvmeControllerIdentityPresent(ctrlData->SerialNumber, ctrlData->ModelNumber)) {
+            return NvmeRejectSetup(DevExt, FALSE);
+        }
+        if (memcmp(DevExt->ControllerSerialNumber, ctrlData->SerialNumber, 20) != 0 ||
+            memcmp(DevExt->ControllerModelNumber, ctrlData->ModelNumber, 40) != 0) {
+            return NvmeRejectSetup(DevExt, TRUE);
+        }
     }
+    NvmeApplyTransfer(DevExt, ctrlData->MaxDataTransferSize);
+read_nsids:
+    DevExt->HpSetupStage = HpStartNamespaceIds;
+    if (!NvmeReadNamespaceIds(DevExt, ctrlData->NumberOfNamespaces)) return FALSE;
 
+identify_namespaces:
+    DevExt->HpSetupStage = HpStartNamespaces;
+    if (!NvmeIdentifyNamespaces(DevExt)) return FALSE;
+    if (DevExt->IdentityHeld) {
+        if (!NvmeMatchNamespaces(DevExt)) {
+            return NvmeRejectSetup(DevExt, TRUE);
+        }
+    }
+    NvmeApplyController(DevExt, ctrlData);
+
+create_queues:
+    DevExt->HpSetupStage = HpStartQueues;
+    if (!NvmeCreateIoQueues(DevExt)) return FALSE;
+
+cache_feature:
+    DevExt->HpSetupStage = HpStartCacheFeature;
     // Volatile write cache state, for MODE SENSE
     DevExt->VwcEnabled = FALSE;
     if (DevExt->VwcPresent) {
@@ -2390,58 +2738,84 @@ BOOLEAN NvmeStartController(IN PHW_DEVICE_EXTENSION DevExt)
         if (NvmeAdminSync(DevExt, &cmd, NVMENT_ADMIN_TIMEOUT_MS)) {
             DevExt->VwcEnabled = (BOOLEAN)((DevExt->SyncDw0 & 1) != 0);
         }
+        if (DevExt->HpSetupYield || DevExt->HpSetupFailed) return FALSE;
     }
 
-    // Full performance: power state 0. A saved feature value or an earlier
-    // driver may have left the controller in a lower (slower) state.
+get_power:
+    DevExt->HpSetupStage = HpStartGetPower;
     DevExt->PowerState = 0;
     if (DevExt->Npss != 0) {
+        BOOLEAN ok;
         memset(&cmd, 0, sizeof(cmd));
         cmd.CDW0.Fields.Opcode = NVME_ADMIN_GET_FEATURES;
         cmd.CDW10 = NVME_FEAT_POWER_MGMT;
-        if (NvmeAdminSync(DevExt, &cmd, NVMENT_ADMIN_TIMEOUT_MS) && (DevExt->SyncDw0 & 0x1F) != 0) {
-#ifdef NVMENT_DBG
-            ScsiDebugPrint(0, "NVMENT: power state %u found, setting 0\n", DevExt->SyncDw0 & 0x1F);
-#endif
-            NvmeSetPowerState(DevExt, 0);
-        }
+        ok = NvmeAdminSync(DevExt, &cmd, NVMENT_ADMIN_TIMEOUT_MS);
+        if (DevExt->HpSetupYield || DevExt->HpSetupFailed) return FALSE;
+        if (ok && (DevExt->SyncDw0 & 0x1F) != 0) goto set_power;
     }
+    goto apst;
 
+set_power:
+    DevExt->HpSetupStage = HpStartSetPower;
+    NvmeSetPowerState(DevExt, 0);
+    if (DevExt->HpSetupYield || DevExt->HpSetupFailed) return FALSE;
+
+apst:
+    DevExt->HpSetupStage = HpStartApst;
     // Autonomous power state transitions with the table built from the
     // power state descriptors (off with APST=0)
     DevExt->ApstOn = FALSE;
     if (DevExt->ApstAllowed && DevExt->ApstSupported && !DevExt->DumpMode) {
-        memset(DevExt->UtilityBuffer, 0, NVME_PAGE_SIZE);
-        memcpy(DevExt->UtilityBuffer, DevExt->ApstTable, sizeof(DevExt->ApstTable));
+        if (!DevExt->HpAdminPending) {
+            memset(DevExt->UtilityBuffer, 0, NVME_PAGE_SIZE);
+            memcpy(DevExt->UtilityBuffer, DevExt->ApstTable, sizeof(DevExt->ApstTable));
+        }
         memset(&cmd, 0, sizeof(cmd));
         cmd.CDW0.Fields.Opcode = NVME_ADMIN_SET_FEATURES;
         cmd.PRP1 = DevExt->UtilityBufferPhys.QuadPart;
         cmd.CDW10 = NVME_FEAT_APST;
         cmd.CDW11 = 1;
         DevExt->ApstOn = NvmeAdminSync(DevExt, &cmd, NVMENT_ADMIN_TIMEOUT_MS);
+        if (DevExt->HpSetupYield || DevExt->HpSetupFailed) return FALSE;
 #ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: APST %s\n", DevExt->ApstOn ? "on" : "refused");
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: APST %s\n", DevExt->ApstOn ? "on" : "refused");
 #endif
     }
 
-    // Host memory buffer given before (a reset or power loss took it back)
+hmb:
+    DevExt->HpSetupStage = HpStartHmb;
     DevExt->HmbOn = FALSE;
     if (DevExt->HmbEntries != 0 && !DevExt->DumpMode) NvmeEnableHmb(DevExt);
+    if (DevExt->HpSetupYield || DevExt->HpSetupFailed) return FALSE;
 
-    // Identify data is in the utility buffer, which is the PRP pool from now on
+aer:
+    DevExt->HpSetupStage = HpStartAer;
+    NvmeConfigureAer(DevExt);
+    if (DevExt->HpSetupYield || DevExt->HpSetupFailed ||
+        (NvmeReadReg32(DevExt, NVME_REG_CSTS) & (NVME_CSTS_RDY | NVME_CSTS_CFS)) != NVME_CSTS_RDY) {
+        return FALSE;
+    }
+    // Copy and null-terminate strings
+    memcpy(DevExt->ControllerSerialNumber, ctrlData->SerialNumber, 20);
+    DevExt->ControllerSerialNumber[20] = 0;
+
+    memcpy(DevExt->ControllerModelNumber, ctrlData->ModelNumber, 40);
+    DevExt->ControllerModelNumber[40] = 0;
+
+    memcpy(DevExt->ControllerFirmwareRevision, ctrlData->FirmwareRevision, 8);
+    DevExt->ControllerFirmwareRevision[8] = 0;
+
     memset(DevExt->UtilityBuffer, 0, NVME_PAGE_SIZE);
     DevExt->PrpListPageBitmap = 0;
     DevExt->Stopped = FALSE;
     DevExt->InitComplete = TRUE;
-
-    // Asynchronous events: health warnings, namespace changes, firmware
-    // activation; the controller tells instead of being asked
-    NvmeStartAer(DevExt);
-
-#ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: Init complete - %u LUN(s), VWC %s\n",
-                   DevExt->LunCount, DevExt->VwcEnabled ? "on" : "off");
-#endif
+    DevExt->NsChangePending = FALSE;
+    DevExt->NsRefresh = FALSE;
+    DevExt->NsListBroken = FALSE;
+    DevExt->HpTicks = 0;
+    DevExt->HpSetupStage = 0;
+    DevExt->IdentityKnown = TRUE;
+    NvmeSubmitAer(DevExt);
     return TRUE;
 }
 
@@ -2451,7 +2825,7 @@ BOOLEAN NvmeStartController(IN PHW_DEVICE_EXTENSION DevExt)
 BOOLEAN NvmeInitializeController(IN PHW_DEVICE_EXTENSION DevExt)
 {
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: NvmeInitializeController called\n");
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeInitializeController called\n");
 #endif
 
     // Read controller capabilities to determine queue sizes and other parameters
@@ -2460,13 +2834,16 @@ BOOLEAN NvmeInitializeController(IN PHW_DEVICE_EXTENSION DevExt)
 
     // Parse MQES (Maximum Queue Entries Supported) from CAP register
     // MQES is 0-based, so actual max queue size is MQES + 1
-    DevExt->MaxQueueEntries = (USHORT)((DevExt->ControllerCapabilities & NVME_CAP_MQES_MASK) + 1);
+    {
+        ULONG entries = (ULONG)(DevExt->ControllerCapabilities & NVME_CAP_MQES_MASK) + 1;
+        DevExt->MaxQueueEntries = (USHORT)(entries > 0xFFFF ? 0xFFFF : entries);
+    }
 
     // Calculate doorbell stride (in bytes)
     DevExt->DoorbellStride = 4 << (((ULONG)(DevExt->ControllerCapabilities >> 32) & 0xF));
 
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: NvmeInitializeController - CAP=%08X%08X VS=%08X MQES=%u DBS=%u\n",
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeInitializeController - CAP=%08X%08X VS=%08X MQES=%u DBS=%u\n",
                    (ULONG)(DevExt->ControllerCapabilities >> 32),
                    (ULONG)(DevExt->ControllerCapabilities & 0xFFFFFFFF),
                    DevExt->Version, DevExt->MaxQueueEntries, DevExt->DoorbellStride);
@@ -2474,7 +2851,7 @@ BOOLEAN NvmeInitializeController(IN PHW_DEVICE_EXTENSION DevExt)
 
     if (!NvmeAllocateQueues(DevExt)) {
 #ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: NvmeInitializeController - out of uncached memory\n");
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeInitializeController - out of uncached memory\n");
 #endif
         return FALSE;
     }
@@ -2495,7 +2872,10 @@ BOOLEAN NvmeInitializeController(IN PHW_DEVICE_EXTENSION DevExt)
 
     DevExt->SMARTEnabled = TRUE;
 
-    return NvmeStartController(DevExt);
+    if (NvmeStartController(DevExt)) return TRUE;
+    DevExt->HpSetupStage = 0;
+    DevExt->HpQueueStage = 0;
+    return FALSE;
 }
 
 //
@@ -2503,70 +2883,200 @@ BOOLEAN NvmeInitializeController(IN PHW_DEVICE_EXTENSION DevExt)
 // a power transition or anything else that lost its state. Requests still
 // outstanding are returned with SRB_STATUS_BUS_RESET; ScsiPort retries them.
 //
-BOOLEAN NvmeReinitialize(IN PHW_DEVICE_EXTENSION DevExt)
+//
+// Snapshot the mounted identity once per recovery. Identify enumerates in
+// NSID order, so compare by NSID and restore the published slot order.
+// Equal zero identifiers fall back to NSID and the native namespace format.
+//
+static VOID NvmeSaveIdentity(IN PHW_DEVICE_EXTENSION DevExt)
 {
-    ULONG l;
+    DevExt->PrevLunCount = DevExt->LunCount;
+    memcpy(DevExt->PrevLuns, DevExt->Luns, sizeof(DevExt->PrevLuns));
+    DevExt->IdentityHeld = TRUE;
+}
 
-#ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: NvmeReinitialize (stopped=%u depth=%u)\n",
-                   DevExt->Stopped, DevExt->CurrentQueueDepth);
-#endif
+static BOOLEAN NvmeSameSavedNamespace(IN PNVME_LUN Prev, IN PNVME_LUN Lun)
+{
+    return (BOOLEAN)(Prev->NativeSize == Lun->NativeSize && Prev->NativeLbaShift == Lun->NativeLbaShift &&
+        Prev->BlockSize == Lun->BlockSize && Prev->LbaShift == Lun->LbaShift &&
+        Prev->NativeFormat == Lun->NativeFormat && Prev->MetaSize == Lun->MetaSize &&
+        Prev->Protection == Lun->Protection && memcmp(Prev->Nguid, Lun->Nguid, sizeof(Lun->Nguid)) == 0 &&
+        memcmp(Prev->Eui64, Lun->Eui64, sizeof(Lun->Eui64)) == 0);
+}
 
-    // Anything in flight is lost with the controller state. This completes
-    // the request HwStartIo is working on as well (RequestsFlushed).
-    DevExt->RequestsFlushed = (BOOLEAN)(DevExt->CurrentQueueDepth != 0);
-    for (l = 0; l < NVMENT_MAX_LUNS; l++) {
-        if (DevExt->Luns[l].NonTaggedInFlight != NULL) {
-            DevExt->RequestsFlushed = TRUE;
+static BOOLEAN NvmeMatchNamespaces(IN PHW_DEVICE_EXTENSION DevExt)
+{
+    ULONG l, i;
+    ULONG slots[NVMENT_MAX_LUNS];
+
+    memset(slots, 0, sizeof(slots));
+    for (i = 0; i < DevExt->LunCount; i++) {
+        PNVME_LUN lun = &DevExt->Luns[i];
+        ULONG nsid = lun->NamespaceId;
+
+        // Prefer a live slot over a hole left by an older namespace that
+        // used the same NSID. A hole is eligible only if its data match.
+        for (l = 0; l < DevExt->PrevLunCount && DevExt->PrevLuns[l].NamespaceId != nsid; l++) ;
+        if (l < DevExt->PrevLunCount) {
+            if (!NvmeSameSavedNamespace(&DevExt->PrevLuns[l], lun)) return FALSE;
+        } else {
+            for (l = 0; l < DevExt->PrevLunCount; l++) {
+                PNVME_LUN prev = &DevExt->PrevLuns[l];
+                if (prev->NamespaceId == 0 && prev->GoneNsid == nsid && NvmeSameSavedNamespace(prev, lun)) break;
+            }
+            if (l == DevExt->PrevLunCount) return FALSE;
         }
-        DevExt->Luns[l].NonTaggedInFlight = NULL;
+        if (slots[l] != 0) return FALSE;
+        slots[l] = nsid;
     }
-    if (DevExt->RequestsFlushed) {
-        ScsiPortCompleteRequest(DevExt, 0, SP_UNTAGGED, SP_UNTAGGED, SRB_STATUS_BUS_RESET);
+    for (l = 0; l < DevExt->PrevLunCount; l++) {
+        if (DevExt->PrevLuns[l].NamespaceId != 0 && slots[l] == 0) return FALSE;
     }
-#ifdef NVMENT_W9X
-    DevExt->XBounceSrb = NULL;
-#endif
-    DevExt->CurrentQueueDepth = 0;
-    DevExt->InitComplete = FALSE;
 
-    if (!NvmeSanitizeController(DevExt) || !NvmeStartController(DevExt)) {
-        DevExt->Stopped = TRUE;
-        return FALSE;
+    // Identify packed active namespaces at the front and cleared the tail.
+    // Move each match to its published slot, then restore unfilled holes.
+    for (l = 0; l < DevExt->PrevLunCount; l++) {
+        ULONG nsid = slots[l];
+
+        if (!nsid || DevExt->Luns[l].NamespaceId == nsid) continue;
+        for (i = 0; i < DevExt->PrevLunCount && DevExt->Luns[i].NamespaceId != nsid; i++) ;
+        if (i < DevExt->PrevLunCount) {
+            NVME_LUN swap = DevExt->Luns[l];
+            DevExt->Luns[l] = DevExt->Luns[i];
+            DevExt->Luns[i] = swap;
+        }
     }
-    if (!DevExt->PollMode) {
-        NvmeEnableInterrupts(DevExt);
+    for (l = 0; l < DevExt->PrevLunCount; l++) {
+        PNVME_LUN prev = &DevExt->PrevLuns[l];
+
+        if (slots[l] == 0) {
+            DevExt->Luns[l] = *prev;
+            DevExt->Luns[l].NonTaggedInFlight = NULL;
+        }
     }
-    NvmeArmHotPlug(DevExt);
-    ScsiPortNotification(NextRequest, DevExt, NULL);
+    DevExt->LunCount = DevExt->PrevLunCount;
     return TRUE;
 }
 
-//
-// NvmeCheckState - Before a request: set the controller up again when it was
-// shut down (power down) or lost its state (reset by a sleep state, the BIOS
-// or another driver: no longer ready, or fatal status).
-//
+VOID NvmeDiscardSetup(IN PHW_DEVICE_EXTENSION DevExt)
+{
+    ULONG l;
+
+    if (DevExt->HpSetupStage) DevExt->MaxTransferSizeBytes = DevExt->HpSetupPreviousTransfer;
+    DevExt->HpSetupStage = 0;
+    DevExt->HpQueueStage = 0;
+    DevExt->HpAdminPending = FALSE;
+    if (DevExt->IdentityHeld) {
+        memcpy(DevExt->Luns, DevExt->PrevLuns, sizeof(DevExt->PrevLuns));
+        DevExt->LunCount = DevExt->PrevLunCount;
+        for (l = 0; l < DevExt->LunCount; l++) DevExt->Luns[l].NonTaggedInFlight = NULL;
+    }
+}
+
+BOOLEAN NvmeReinitialize(IN PHW_DEVICE_EXTENSION DevExt)
+{
+    ULONG csts;
+
+    if (!DevExt->HpSettingUp) {
+        DevExt->HpSetupFailed = FALSE;
+        DevExt->HpSetupYield = FALSE;
+    }
+    if (DevExt->Replaced || (!DevExt->HpTimerSetup && !NvmeRestorePciDecode(DevExt))) return FALSE;
+    csts = NvmeReadReg32(DevExt, NVME_REG_CSTS);
+    if (csts == 0xFFFFFFFF) return FALSE;
+    DevExt->Stopped = TRUE;
+    DevExt->InitComplete = FALSE;
+    if (DevExt->IdentityKnown && !DevExt->IdentityHeld) NvmeSaveIdentity(DevExt);
+
+    if (DevExt->HpSetupStage) {
+        // A new loss or a controller reset invalidates the in-progress admin queue.
+        if (!DevExt->HpRecovering || !DevExt->HpSettingUp || (csts & NVME_CSTS_CFS) ||
+            (DevExt->HpSetupStage != HpStartReady && !(csts & NVME_CSTS_RDY)) ||
+            NvmeReadReg64(DevExt, NVME_REG_ASQ) != DevExt->AdminQueue.SubmissionQueuePhys.QuadPart ||
+            NvmeReadReg64(DevExt, NVME_REG_ACQ) != DevExt->AdminQueue.CompletionQueuePhys.QuadPart ||
+            !(NvmeReadReg32(DevExt, NVME_REG_CC) & NVME_CC_ENABLE)) {
+            NvmeDiscardSetup(DevExt);
+        } else {
+            goto start;
+        }
+    }
+    NvmeWriteReg32(DevExt, NVME_REG_INTMS, 0xFFFFFFFF);
+    if (DevExt->IdentityKnown && !DevExt->HpDmaStopped && !DevExt->HpOffline &&
+        !NvmePreserveCache(DevExt, TRUE)) {
+        if (DevExt->HpCacheWaiting && DevExt->HpSettingUp && !DevExt->DumpMode) return FALSE;
+        if (NvmeReadReg32(DevExt, NVME_REG_CSTS) == 0xFFFFFFFF) return FALSE;
+    }
+    DevExt->HpCacheWaiting = FALSE;
+    if (!NvmeSanitizeController(DevExt)) return FALSE;
+    DevExt->HpDmaStopped = TRUE;
+
+    // Expiry may have fenced the PCI function, and a PCI reset can also
+    // clear bus mastering. Restore DMA only after confirming disable,
+    // before issuing Identify on fresh admin rings.
+    if (NVME_RECOVERY_PCI(DevExt)) {
+        USHORT command = ReadPciConfigWord(DevExt, PCI_COMMAND_OFFSET);
+        if (command == 0xFFFF) return FALSE;
+        if (!(command & PCI_ENABLE_BUS_MASTER)) {
+            WritePciConfigWord(DevExt, PCI_COMMAND_OFFSET, (USHORT)(command | PCI_ENABLE_BUS_MASTER));
+            command = ReadPciConfigWord(DevExt, PCI_COMMAND_OFFSET);
+            if (command == 0xFFFF || !(command & PCI_ENABLE_BUS_MASTER)) return FALSE;
+        }
+    }
+    // The old queues have been disabled. Only now may setup reuse them.
+    if (!DevExt->HpRecovering) NvmeFailIssuedRequests(DevExt, SRB_STATUS_BUS_RESET);
+    DevExt->HpSetupPreviousTransfer = DevExt->MaxTransferSizeBytes;
+#ifdef NVMENT_W9X
+    DevExt->XBounceSrb = NULL;
+#endif
+    DevExt->AerOutstanding = FALSE;
+    DevExt->AerLogPending = FALSE;
+    DevExt->AerLogInFlight = FALSE;
+
+start:
+    if (!NvmeStartController(DevExt)) {
+        if (DevExt->HpSetupYield) return FALSE;
+        NvmeDiscardSetup(DevExt);
+        if (DevExt->Replaced) NvmeSanitizeController(DevExt);
+        return FALSE;
+    }
+    DevExt->IdentityHeld = FALSE;
+    DevExt->HpOffline = FALSE;
+    DevExt->HpDmaStopped = FALSE;
+    DevExt->HpRecovering = FALSE;
+#ifdef NVMENT_W9X
+    DevExt->HpPciWriteRefused = FALSE;
+    if (!DevExt->PollMode && !NVME_RECOVERY_PCI(DevExt)) {
+        // PCI resources and command bits must already be usable here.
+        // Unmask the controller without entering Configuration Manager.
+        NvmeWriteReg32(DevExt, NVME_REG_INTMC, 0x00000001);
+    } else
+#endif
+    if (!DevExt->PollMode) NvmeEnableInterrupts(DevExt);
+    if (!DevExt->HpSettingUp) NvmeArmHotPlug(DevExt);
+    return TRUE;
+}
+
 BOOLEAN NvmeCheckState(IN PHW_DEVICE_EXTENSION DevExt)
 {
     ULONG csts;
 
-    if (DevExt->ControllerRegisters == NULL) {
+    if (DevExt->ControllerRegisters == NULL || DevExt->Replaced || DevExt->HpOffline || DevExt->HpRecovering) return FALSE;
+    csts = NvmeReadReg32(DevExt, NVME_REG_CSTS);
+    if (!DevExt->Stopped && (csts & (NVME_CSTS_RDY | NVME_CSTS_CFS)) == NVME_CSTS_RDY) {
+        return TRUE;
+    }
+    if (csts == 0xFFFFFFFF || (DevExt->HotPlug && !DevExt->Stopped)) {
+        if (DevExt->HotPlug || DevExt->HpIssued != NULL) {
+            if (csts != 0xFFFFFFFF) NvmeWriteReg32(DevExt, NVME_REG_INTMS, 0xFFFFFFFF);
+            NvmeBeginRecovery(DevExt);
+        }
         return FALSE;
     }
-    csts = NvmeReadReg32(DevExt, NVME_REG_CSTS);
-    if (csts == 0xFFFFFFFF) {
-        return FALSE;                           // gone or powered off: not set up again
+    if (NvmeReinitialize(DevExt)) return TRUE;
+    if (DevExt->HpIssued != NULL || (DevExt->HotPlug && !DevExt->Replaced)) {
+        NvmeBeginRecovery(DevExt);
     }
-    if (!DevExt->Stopped) {
-        if ((csts & NVME_CSTS_RDY) && !(csts & NVME_CSTS_CFS)) {
-            return TRUE;
-        }
-#ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: controller state lost (CSTS=%08X)\n", csts);
-#endif
-    }
-    return NvmeReinitialize(DevExt);
+    return FALSE;
 }
 
 //
@@ -2682,7 +3192,7 @@ VOID NvmeSetupHmb(IN PHW_DEVICE_EXTENSION DevExt)
     if (want > limit) want = limit;
     if (want == 0 || want < DevExt->Hmmin) {
 #ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: HMB: %u KB preferred, %u KB minimum, limit %u KB: not given\n",
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: HMB: %u KB preferred, %u KB minimum, limit %u KB: not given\n",
                        DevExt->Hmpre * 4, DevExt->Hmmin * 4, limit * 4);
 #endif
         return;
@@ -2724,7 +3234,7 @@ VOID NvmeSetupHmb(IN PHW_DEVICE_EXTENSION DevExt)
         NvmeFreeHmb(DevExt, virt, n);
         MmFreeContiguousMemory(list);
 #ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: HMB: only %u KB of %u KB taken, not given\n", total * 4, want * 4);
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: HMB: only %u KB of %u KB taken, not given\n", total * 4, want * 4);
 #endif
         return;
     }
@@ -2737,7 +3247,7 @@ VOID NvmeSetupHmb(IN PHW_DEVICE_EXTENSION DevExt)
         DevExt->HmbList = NULL;
     }
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: HMB: %u KB in %u piece(s) (preferred %u KB, minimum %u KB): %s\n",
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: HMB: %u KB in %u piece(s) (preferred %u KB, minimum %u KB): %s\n",
                    total * 4, n, DevExt->Hmpre * 4, DevExt->Hmmin * 4, DevExt->HmbOn ? "on" : "refused");
 #endif
 }
@@ -2796,7 +3306,7 @@ BOOLEAN NvmeSetVolatileWriteCache(IN PHW_DEVICE_EXTENSION DevExt, IN BOOLEAN Ena
 VOID NvmeEnableInterrupts(IN PHW_DEVICE_EXTENSION DevExt)
 {
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: NvmeEnableInterrupts called\n");
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeEnableInterrupts called\n");
 #endif
 
     // Step 1: Enable interrupts at PCI Command Register level (clear bit 10)
@@ -2805,13 +3315,13 @@ VOID NvmeEnableInterrupts(IN PHW_DEVICE_EXTENSION DevExt)
         pciCommand &= ~PCI_INTERRUPT_DISABLE;  // Clear interrupt disable bit
         WritePciConfigWord(DevExt, PCI_COMMAND_OFFSET, pciCommand);
 #ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: Enabled interrupts at PCI level, Command=%04X\n", pciCommand);
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: Enabled interrupts at PCI level, Command=%04X\n", pciCommand);
 #endif
     }
 
     // Step 2: Unmask interrupts at NVMe controller level (unmask vector 0)
     NvmeWriteReg32(DevExt, NVME_REG_INTMC, 0x00000001);
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: Unmasked interrupts at NVMe controller level (INTMC=0x00000001)\n");
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: Unmasked interrupts at NVMe controller level (INTMC=0x00000001)\n");
 #endif
 }

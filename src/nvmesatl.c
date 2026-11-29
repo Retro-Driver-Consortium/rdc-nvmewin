@@ -10,20 +10,21 @@ static BOOLEAN IsTagged(IN PSCSI_REQUEST_BLOCK Srb)
 BOOLEAN ScsiSuccess(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb)
 {
     Srb->SrbStatus = SRB_STATUS_SUCCESS;
-    ScsiPortNotification(RequestComplete, DevExt, Srb);
-    ScsiPortNotification(NextRequest, DevExt, NULL);
+    NvmeCompleteSrb(DevExt, Srb);
+    NvmeNextRequest(DevExt);
     return TRUE;
 }
 
 BOOLEAN ScsiBusy(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb)
 {
+    if (NvmeRetryHeld(DevExt, Srb)) return TRUE;
     Srb->SrbStatus = SRB_STATUS_BUSY;
-    ScsiPortNotification(RequestComplete, DevExt, Srb);    
+    NvmeCompleteSrb(DevExt, Srb);
     if (DevExt->CurrentPrpListPagesUsed >= DevExt->SgListPages
         || DevExt->CurrentQueueDepth) {
         DevExt->Busy = TRUE;
     } else {
-        ScsiPortNotification(NextRequest, DevExt, NULL);  
+        NvmeNextRequest(DevExt);
     }
     return TRUE;
 }
@@ -31,22 +32,22 @@ BOOLEAN ScsiBusy(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb)
 BOOLEAN ScsiError(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb, IN UCHAR SrbStatus)
 {
     Srb->SrbStatus = SrbStatus;
-    ScsiPortNotification(RequestComplete, DevExt, Srb);
-    ScsiPortNotification(NextRequest, DevExt, NULL);
+    NvmeCompleteSrb(DevExt, Srb);
+    NvmeNextRequest(DevExt);
     return TRUE;
 }
 
 BOOLEAN ScsiPending(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb, IN int Next)
 {
     Srb->SrbStatus = SRB_STATUS_PENDING;
-    if (!Next) {
+    if (DevExt->HpSerialize || DevExt->HpDraining || !Next) {
         DevExt->Busy = TRUE; // completion will send next reqest
         return TRUE;
     }
     if (IsTagged(Srb))
         ScsiPortNotification(NextLuRequest, DevExt, Srb->PathId, Srb->TargetId, Srb->Lun);
     else
-        ScsiPortNotification(NextRequest, DevExt, NULL);
+        NvmeNextRequest(DevExt);
     return TRUE;
 }
 
@@ -647,10 +648,10 @@ BOOLEAN ScsiHandleReadWrite(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLO
 
     // Validate transfer size against MDTS
     if (Srb->DataTransferLength > DevExt->MaxTransferSizeBytes) {
-        ScsiDebugPrint(0, "NVMENT: Buffer size %u exceeds MDTS limit %u - rejecting\n",
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: Buffer size %u exceeds MDTS limit %u - rejecting\n",
                        Srb->DataTransferLength, DevExt->MaxTransferSizeBytes);
 #ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: Buffer size %u exceeds MDTS limit %u - rejecting\n",
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: Buffer size %u exceeds MDTS limit %u - rejecting\n",
                        Srb->DataTransferLength, DevExt->MaxTransferSizeBytes);
 #endif
         DevExt->RejectedRequests++;        
@@ -662,7 +663,7 @@ BOOLEAN ScsiHandleReadWrite(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLO
         // Non-tagged request - only one can be in flight at a time
         if (lun->NonTaggedInFlight) {
 #ifdef NVMENT_DBG
-            ScsiDebugPrint(0, "NVMENT: Non-tagged request rejected - another non-tagged request in flight tag:%02X\n", Srb->QueueTag);
+            ScsiDebugPrint(0, "RDC NVMe driver for Windows: Non-tagged request rejected - another non-tagged request in flight tag:%02X\n", Srb->QueueTag);
 #endif
             return ScsiBusy(DevExt, Srb);
         }
@@ -674,18 +675,18 @@ BOOLEAN ScsiHandleReadWrite(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLO
     // Log HEAD_OF_QUEUE tags (treated as SIMPLE since NVMe has no priority queuing)
     if ((Srb->SrbFlags & SRB_FLAGS_QUEUE_ACTION_ENABLE) &&
         (Srb->QueueAction == SRB_HEAD_OF_QUEUE_TAG_REQUEST)) {
-        ScsiDebugPrint(0, "NVMENT: HEAD_OF_QUEUE tag - treating as SIMPLE (no HW priority support)\n");
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: HEAD_OF_QUEUE tag - treating as SIMPLE (no HW priority support)\n");
     }
 #endif
 
     // For ORDERED tags, submit a Flush command first to drain all prior operations
-    if ((Srb->SrbFlags & SRB_FLAGS_QUEUE_ACTION_ENABLE) &&
+    if (!DevExt->HpSerialize && (Srb->SrbFlags & SRB_FLAGS_QUEUE_ACTION_ENABLE) &&
         (Srb->QueueAction == SRB_ORDERED_QUEUE_TAG_REQUEST)) {
         NVME_COMMAND flushCmd;
         USHORT flushCommandId;
 
 #ifdef NVMENT_DBG_EXTRA
-        ScsiDebugPrint(0, "NVMENT: ORDERED tag on I/O - submitting Flush before I/O\n");
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: ORDERED tag on I/O - submitting Flush before I/O\n");
 #endif
         // Build flush command with special ORDERED flush CID
         flushCommandId = NvmeBuildFlushCommandId(Srb);
@@ -697,7 +698,7 @@ BOOLEAN ScsiHandleReadWrite(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLO
         flushCmd.NSID = lun->NamespaceId;
 
 #ifdef NVMENT_DBG_EXTRA
-        ScsiDebugPrint(0, "NVMENT: Submitting Flush (CID=%d) before ORDERED I/O\n", flushCommandId);
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: Submitting Flush (CID=%d) before ORDERED I/O\n", flushCommandId);
 #endif
         if (!NvmeSubmitIoCommand(DevExt, &flushCmd)) {
             // Flush submission failed
@@ -731,7 +732,16 @@ BOOLEAN ScsiHandleReadWrite(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLO
 
     // Submit the command to the I/O queue.
     if (NvmeSubmitIoCommand(DevExt, &nvmeCmd)) {
-        // Command submitted successfully, mark SRB as pending.
+        // TRIM-pattern writes may have been translated to DSM, which
+        // is outside the replay policy.
+        if (DevExt->HotPlug) {
+            srbExt->HpOpcode = nvmeCmd.CDW0.Fields.Opcode;
+            srbExt->HpMutates = (BOOLEAN)(srbExt->HpOpcode == NVME_CMD_WRITE || srbExt->HpOpcode == NVME_CMD_DSM);
+            if (srbExt->HpOpcode == NVME_CMD_WRITE) NvmeTrackWrite(DevExt, Srb);
+            srbExt->HpFirstLba = ((ULONGLONG)nvmeCmd.CDW11 << 32) | nvmeCmd.CDW10;
+            srbExt->HpLastLba = srbExt->HpFirstLba + (nvmeCmd.CDW12 & 0xFFFF);
+            srbExt->HpDsmRanges = srbExt->HpOpcode == NVME_CMD_DSM ? 1 : 0;
+        }
         return ScsiPending(DevExt, Srb, 
             DevExt->CurrentPrpListPagesUsed < (ULONG)(DevExt->SgListPages)
             && DevExt->CurrentQueueDepth < DevExt->IoCapacity);
@@ -760,7 +770,7 @@ BOOLEAN ScsiHandleLogSense(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOC
     pageCode = ScsiGetLogPageCodeFromSrb(Srb);
 
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: ScsiHandleLogSense - Page Code=0x%02X\n", pageCode);
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: ScsiHandleLogSense - Page Code=0x%02X\n", pageCode);
 #endif
 
     // Supported pages: answered here
@@ -789,7 +799,7 @@ BOOLEAN ScsiHandleLogSense(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOC
         // Issue async NVMe Get Log Page command for SMART/Health info
         if (!NvmeGetLogPage(DevExt, Srb, NVME_LOG_PAGE_SMART_HEALTH)) {
 #ifdef NVMENT_DBG
-            ScsiDebugPrint(0, "NVMENT: Failed to submit Get Log Page for LOG SENSE\n");
+            ScsiDebugPrint(0, "RDC NVMe driver for Windows: Failed to submit Get Log Page for LOG SENSE\n");
 #endif        
             return ScsiError(DevExt, Srb, SRB_STATUS_ERROR);
         }
@@ -821,13 +831,13 @@ BOOLEAN ScsiHandleSatPassthrough(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUES
     // Parse and validate the SAT command
     if (!ScsiParseSatCommand(Srb, &ataCommand, &ataFeatures, &ataCylLow, &ataCylHigh)) {
 #ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: SAT command rejected - not a supported SMART read\n");
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: SAT command rejected - not a supported SMART read\n");
 #endif
         return ScsiError(DevExt, Srb, SRB_STATUS_INVALID_REQUEST);
     }
 
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: SAT PASS-THROUGH - ATA Cmd=0x%02X Feature=0x%02X CylLow=0x%02X CylHi=0x%02X\n",
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: SAT PASS-THROUGH - ATA Cmd=0x%02X Feature=0x%02X CylLow=0x%02X CylHi=0x%02X\n",
                    ataCommand, ataFeatures, ataCylLow, ataCylHigh);
 #endif
 
@@ -890,7 +900,7 @@ BOOLEAN ScsiHandleFlush(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK S
         // Non-tagged request - only one can be in flight at a time
         if (lun->NonTaggedInFlight) {
 #ifdef NVMENT_DBG
-            ScsiDebugPrint(0, "NVMENT: Non-tagged flush rejected - another non-tagged request in flight\n");
+            ScsiDebugPrint(0, "RDC NVMe driver for Windows: Non-tagged flush rejected - another non-tagged request in flight\n");
 #endif
             return ScsiBusy(DevExt, Srb);
         }
@@ -910,6 +920,9 @@ BOOLEAN ScsiHandleFlush(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK S
 
     // Submit the Flush command
     if (NvmeSubmitIoCommand(DevExt, &nvmeCmd)) {
+        if (DevExt->HotPlug && Srb->SrbExtension != NULL) {
+            ((PNVME_SRB_EXTENSION)Srb->SrbExtension)->HpOpcode = NVME_CMD_FLUSH;
+        }
         return ScsiPending(DevExt, Srb, 1);
     } else {
         // Submission failed
@@ -921,13 +934,14 @@ BOOLEAN ScsiHandleFlush(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK S
 //
 // ScsiSubmitNoData - Submit a no-data I/O command (Verify) for an SRB
 //
-static BOOLEAN ScsiSubmitNoData(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb, IN PNVME_COMMAND Cmd)
+static BOOLEAN ScsiSubmitNoData(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb, IN PNVME_COMMAND Cmd, IN UCHAR Page)
 {
     PNVME_LUN lun = &DevExt->Luns[NVME_LUN_INDEX(Srb)];
     PNVME_SRB_EXTENSION srbExt = (PNVME_SRB_EXTENSION)Srb->SrbExtension;
 
     if (!IsTagged(Srb)) {
         if (lun->NonTaggedInFlight) {
+            if (Page != 0xFF) FreePrpListPage(DevExt, Page);
             return ScsiBusy(DevExt, Srb);
         }
         lun->NonTaggedInFlight = Srb;
@@ -936,11 +950,18 @@ static BOOLEAN ScsiSubmitNoData(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST
     Cmd->CDW0.Fields.CommandId = NvmeBuildCommandId(DevExt, Srb);
     Cmd->NSID = lun->NamespaceId;
     if (NvmeSubmitIoCommand(DevExt, Cmd)) {
+        srbExt->PrpListPage = Page;
+        if (DevExt->HotPlug) {
+            srbExt->HpOpcode = Cmd->CDW0.Fields.Opcode;
+            srbExt->HpMutates = (BOOLEAN)(srbExt->HpOpcode == NVME_CMD_DSM);
+            srbExt->HpDsmRanges = srbExt->HpMutates ? (USHORT)(Cmd->CDW10 + 1) : 0;
+        }
         return ScsiPending(DevExt, Srb, 1);
     }
     if (!IsTagged(Srb)) {
         lun->NonTaggedInFlight = NULL;
     }
+    if (Page != 0xFF) FreePrpListPage(DevExt, Page);
     return ScsiBusy(DevExt, Srb);
 }
 
@@ -982,7 +1003,7 @@ BOOLEAN ScsiHandleVerify(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK 
     cmd.CDW10 = (ULONG)((lba << lun->LbaShift) & 0xFFFFFFFF);
     cmd.CDW11 = (ULONG)((lba << lun->LbaShift) >> 32);
     cmd.CDW12 = (count << lun->LbaShift) - 1;
-    return ScsiSubmitNoData(DevExt, Srb, &cmd);
+    return ScsiSubmitNoData(DevExt, Srb, &cmd, 0xFF);
 }
 
 //
@@ -992,7 +1013,6 @@ BOOLEAN ScsiHandleVerify(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK 
 BOOLEAN ScsiHandleUnmap(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb)
 {
     PNVME_LUN lun = &DevExt->Luns[NVME_LUN_INDEX(Srb)];
-    PNVME_SRB_EXTENSION srbExt = (PNVME_SRB_EXTENSION)Srb->SrbExtension;
     PUCHAR param = (PUCHAR)Srb->DataBuffer;
     PULONG ranges;
     NVME_COMMAND cmd;
@@ -1082,12 +1102,7 @@ BOOLEAN ScsiHandleUnmap(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK S
     cmd.PRP1 = GetPrpListPagePhysical(DevExt, page).QuadPart;
     cmd.CDW10 = count - 1;
     cmd.CDW11 = NVME_DSM_DEALLOCATE;
-    if (!ScsiSubmitNoData(DevExt, Srb, &cmd) || Srb->SrbStatus != SRB_STATUS_PENDING) {
-        FreePrpListPage(DevExt, page);
-        return TRUE;
-    }
-    srbExt->PrpListPage = page;     // freed by the I/O completion
-    return TRUE;
+    return ScsiSubmitNoData(DevExt, Srb, &cmd, page);
 }
 
 //
@@ -1288,7 +1303,7 @@ BOOLEAN ScsiHandleModeSense(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLO
     PNVME_LUN lun = &DevExt->Luns[NVME_LUN_INDEX(Srb)];
 
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: ScsiHandleModeSense called DataTransferLength:%d\n", Srb->DataTransferLength);
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: ScsiHandleModeSense called DataTransferLength:%d\n", Srb->DataTransferLength);
 #endif
 
     buffer = (PUCHAR)Srb->DataBuffer;
@@ -1312,13 +1327,13 @@ BOOLEAN ScsiHandleModeSense(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLO
     // Check buffer size
     if (Srb->DataTransferLength < headerSize) {
 #ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: ModeSense buffer too small\n");
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: ModeSense buffer too small\n");
 #endif
         return ScsiError(DevExt, Srb, SRB_STATUS_DATA_OVERRUN);
     }
 
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: ModeSense pageCode=0x%02X pageControl=0x%02X dbd=%d\n",
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: ModeSense pageCode=0x%02X pageControl=0x%02X dbd=%d\n",
                    pageCode, pageControl, dbd);
 #endif
 
@@ -1762,34 +1777,34 @@ BOOLEAN ScsiHandleModeSense(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLO
 
     Srb->DataTransferLength = totalLength;
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: ModeSense completed, returning %d bytes\n", totalLength);
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: ModeSense completed, returning %d bytes\n", totalLength);
 #endif
     return ScsiSuccess(DevExt, Srb);
 }
 
 //
-// HandleIO_NVMENT - Process NVMENT custom IOCTLs
+// HandleIO_RDC NVMe driver for Windows - Process custom miniport IOCTLs
 //
 BOOLEAN HandleIO_NVMENT(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb)
 {
     PSRB_IO_CONTROL srbControl;
 
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: HandleIO_NVMENT called - DataTransferLength=%u\n",
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: HandleIO_NVMENT called - DataTransferLength=%u\n",
                    Srb->DataTransferLength);
 #endif
 
     srbControl = (PSRB_IO_CONTROL)Srb->DataBuffer;
 
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: NVMENT IOCTL ControlCode=0x%08X Length=%u\n",
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: IOCTL ControlCode=0x%08X Length=%u\n",
                    srbControl->ControlCode, srbControl->Length);
 #endif
 
     switch (srbControl->ControlCode) {
         case NVMENT_IOCTL_QUERY_INFO:
 #ifdef NVMENT_DBG
-            ScsiDebugPrint(0, "NVMENT: NVMENT QUERY_INFO\n");
+            ScsiDebugPrint(0, "RDC NVMe driver for Windows: QUERY_INFO\n");
 #endif
             // Optional NVMENT_INFO after the header (older callers send none)
             if (srbControl->Length >= NVMENT_INFO_SIZE_V1 &&
@@ -1831,25 +1846,26 @@ BOOLEAN HandleIO_NVMENT(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK S
             // For an ACPI/APM driver on NT 3.1-4.0: shutdown notification
             // (the controller writes its volatile cache back). The next
             // request or POWER_UP sets the controller up again.
-            NvmePowerDown(DevExt);
-            srbControl->ReturnCode = 0;
+            if (!DevExt->HpRecovering) NvmePowerDown(DevExt);
+            srbControl->ReturnCode = DevExt->HpRecovering ? 1 : 0;
             Srb->SrbStatus = SRB_STATUS_SUCCESS;
             return TRUE;
 
         case NVMENT_IOCTL_POWER_UP:
-            srbControl->ReturnCode = (DevExt->Stopped && !NvmeReinitialize(DevExt)) ? 1 : 0;
+            srbControl->ReturnCode = (DevExt->HpRecovering ||
+                (DevExt->Stopped && !NvmeReinitialize(DevExt))) ? 1 : 0;
             Srb->SrbStatus = SRB_STATUS_SUCCESS;
             return TRUE;
 
         case NVMENT_IOCTL_TRIM_MODE_ON:
 #ifdef NVMENT_DBG
-            ScsiDebugPrint(0, "NVMENT: NVMENT TRIM_MODE_ON (Length=%u)\n", srbControl->Length);
+            ScsiDebugPrint(0, "RDC NVMe driver for Windows: TRIM_MODE_ON (Length=%u)\n", srbControl->Length);
 #endif
             // Validate that we have the 4KB pattern buffer
             if (srbControl->Length != 4096 ||
                 Srb->DataTransferLength < sizeof(SRB_IO_CONTROL) + 4096) {
 #ifdef NVMENT_DBG
-                ScsiDebugPrint(0, "NVMENT: NVMENT TRIM_MODE_ON invalid length (expected 4096, got %u)\n",
+                ScsiDebugPrint(0, "RDC NVMe driver for Windows: TRIM_MODE_ON invalid length (expected 4096, got %u)\n",
                                srbControl->Length);
 #endif
                 srbControl->ReturnCode = 1;  // Error
@@ -1857,7 +1873,7 @@ BOOLEAN HandleIO_NVMENT(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK S
                 return FALSE;
             }
 
-            if (DevExt->TrimPattern == NULL) {
+            if (DevExt->TrimPattern == NULL || DevExt->HpWriteThrough) {
                 srbControl->ReturnCode = 1;
                 Srb->SrbStatus = SRB_STATUS_ERROR;
                 return FALSE;
@@ -1876,7 +1892,7 @@ BOOLEAN HandleIO_NVMENT(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK S
             DevExt->TrimEnable = TRUE;
 
 #ifdef NVMENT_DBG
-            ScsiDebugPrint(0, "NVMENT: NVMENT TRIM mode enabled, pattern stored\n");
+            ScsiDebugPrint(0, "RDC NVMe driver for Windows: TRIM mode enabled, pattern stored\n");
 #endif
             Srb->SrbStatus = SRB_STATUS_SUCCESS;
             srbControl->ReturnCode = 0;  // Success
@@ -1907,7 +1923,7 @@ BOOLEAN HandleIO_NVMENT(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK S
                 if (st->PathId == 0 && st->Lun < NVMENT_LUNS_PER_TARGET && index < NVMENT_MAX_LUNS &&
                     DevExt->Luns[index].NamespaceId != 0) {
                     st->Flags |= NVMENT_TRIM_STATUS_PRESENT;
-                    if ((DevExt->Oncs & NVME_ONCS_DSM) && DevExt->TrimPattern != NULL) {
+                    if ((DevExt->Oncs & NVME_ONCS_DSM) && DevExt->TrimPattern != NULL && !DevExt->HpWriteThrough) {
                         st->Flags |= NVMENT_TRIM_STATUS_CAN_TRIM;
                     }
                     st->BlockSize = DevExt->Luns[index].BlockSize;
@@ -1925,13 +1941,13 @@ BOOLEAN HandleIO_NVMENT(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK S
 
         case NVMENT_IOCTL_TRIM_MODE_OFF:
 #ifdef NVMENT_DBG
-            ScsiDebugPrint(0, "NVMENT: NVMENT TRIM_MODE_OFF\n");
+            ScsiDebugPrint(0, "RDC NVMe driver for Windows: TRIM_MODE_OFF\n");
 #endif
             // Disable TRIM mode
             DevExt->TrimEnable = FALSE;
 
 #ifdef NVMENT_DBG
-            ScsiDebugPrint(0, "NVMENT: NVMENT TRIM mode disabled\n");
+            ScsiDebugPrint(0, "RDC NVMe driver for Windows: TRIM mode disabled\n");
 #endif
             Srb->SrbStatus = SRB_STATUS_SUCCESS;
             srbControl->ReturnCode = 0;  // Success
@@ -1939,7 +1955,7 @@ BOOLEAN HandleIO_NVMENT(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK S
 
         default:
 #ifdef NVMENT_DBG
-            ScsiDebugPrint(0, "NVMENT: NVMENT unknown ControlCode: 0x%08X\n", srbControl->ControlCode);
+            ScsiDebugPrint(0, "RDC NVMe driver for Windows: unknown ControlCode: 0x%08X\n", srbControl->ControlCode);
 #endif
             srbControl->ReturnCode = 1;  // Error
             // Don't set SRB status - let caller set SRB_STATUS_INVALID_REQUEST
@@ -1965,14 +1981,14 @@ BOOLEAN HandleIO_NvmeMini(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK
     USHORT commandId;
 
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: HandleIO_NvmeMini called - DataTransferLength=%u\n",
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: HandleIO_NvmeMini called - DataTransferLength=%u\n",
                    Srb->DataTransferLength);
 #endif
 
     srbControl = (PSRB_IO_CONTROL)Srb->DataBuffer;
 
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: NvmeMini IOCTL ControlCode=0x%08X Length=%u\n",
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeMini IOCTL ControlCode=0x%08X Length=%u\n",
                    srbControl->ControlCode, srbControl->Length);
 #endif
 
@@ -1981,7 +1997,7 @@ BOOLEAN HandleIO_NvmeMini(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK
     nvmeCmd = nvmePassThru->Command;  // 16 DWORDs (64 bytes) NVMe command
 
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: NVME_PASS_THROUGH - QueueId=%u Direction=%u DataBufferLen=%u MetaDataLen=%u ReturnBufferLen=%u\n",
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: NVME_PASS_THROUGH - QueueId=%u Direction=%u DataBufferLen=%u MetaDataLen=%u ReturnBufferLen=%u\n",
                    nvmePassThru->QueueId, nvmePassThru->Direction, nvmePassThru->DataBufferLen,
                    nvmePassThru->MetaDataLen, nvmePassThru->ReturnBufferLen);
 #endif
@@ -1989,7 +2005,7 @@ BOOLEAN HandleIO_NvmeMini(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK
     // Verify this is an Admin queue command (QueueId == 0)
     if (nvmePassThru->QueueId != 0) {
 #ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: HandleIO_NvmeMini not Admin queue (QueueId=%u)\n",
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: HandleIO_NvmeMini not Admin queue (QueueId=%u)\n",
                        nvmePassThru->QueueId);
 #endif
         return FALSE;
@@ -2002,7 +2018,7 @@ BOOLEAN HandleIO_NvmeMini(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK
     namespaceId = nvmeCmd[1];
 
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: NVMe Admin command - Opcode=%02X NSID=0x%08X\n",
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: NVMe Admin command - Opcode=%02X NSID=0x%08X\n",
                    nvmeOpcode, namespaceId);
 #endif
 
@@ -2016,13 +2032,13 @@ BOOLEAN HandleIO_NvmeMini(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK
             commandId = NvmeBuildAdminCommandId(DevExt, Srb, ADMIN_KIND_USER);
 
 #ifdef NVMENT_DBG
-            ScsiDebugPrint(0, "NVMENT: NvmeMini IDENTIFY - NSID=%u CNS=%02X CDW10=%08X CID=%04X\n",
+            ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeMini IDENTIFY - NSID=%u CNS=%02X CDW10=%08X CID=%04X\n",
                            namespaceId, parameter, nvmeCmd[10], commandId);
 #endif
 
             if (!NvmeIdentifyEx(DevExt, namespaceId, parameter, commandId, Srb)) {
 #ifdef NVMENT_DBG
-                ScsiDebugPrint(0, "NVMENT: NvmeIdentifyEx failed\n");
+                ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeIdentifyEx failed\n");
 #endif
                 srbControl->ReturnCode = 1;  // Error
                 Srb->SrbStatus = SRB_STATUS_ERROR;
@@ -2046,7 +2062,7 @@ BOOLEAN HandleIO_NvmeMini(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK
                 commandId = NvmeBuildAdminCommandId(DevExt, Srb, ADMIN_KIND_USER);
 
 #ifdef NVMENT_DBG
-                ScsiDebugPrint(0, "NVMENT: NvmeMini GET_LOG_PAGE - NSID=%u LID=%02X CDW10=%08X (NUMDL=%u) CID=%04X\n",
+                ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeMini GET_LOG_PAGE - NSID=%u LID=%02X CDW10=%08X (NUMDL=%u) CID=%04X\n",
                                namespaceId, parameter, nvmeCmd[10], numdl, commandId);
 #endif
 
@@ -2060,7 +2076,7 @@ BOOLEAN HandleIO_NvmeMini(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK
                         if (numDwords < 64) {
                             numDwords = 64;
 #ifdef NVMENT_DBG
-                            ScsiDebugPrint(0, "NVMENT: Fixing NUMDL for Error log (was %u, now 64 DWORDs)\n", numdl + 1);
+                            ScsiDebugPrint(0, "RDC NVMe driver for Windows: Fixing NUMDL for Error log (was %u, now 64 DWORDs)\n", numdl + 1);
 #endif
                         }
                         break;
@@ -2068,7 +2084,7 @@ BOOLEAN HandleIO_NvmeMini(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK
                         if (numDwords != 128) {
                             numDwords = 128;
 #ifdef NVMENT_DBG
-                            ScsiDebugPrint(0, "NVMENT: Fixing NUMDL for SMART log (was %u, now 128 DWORDs)\n", numdl + 1);
+                            ScsiDebugPrint(0, "RDC NVMe driver for Windows: Fixing NUMDL for SMART log (was %u, now 128 DWORDs)\n", numdl + 1);
 #endif
                         }
                         break;
@@ -2076,7 +2092,7 @@ BOOLEAN HandleIO_NvmeMini(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK
                         if (numDwords != 128) {
                             numDwords = 128;
 #ifdef NVMENT_DBG
-                            ScsiDebugPrint(0, "NVMENT: Fixing NUMDL for Firmware Slot log (was %u, now 128 DWORDs)\n", numdl + 1);
+                            ScsiDebugPrint(0, "RDC NVMe driver for Windows: Fixing NUMDL for Firmware Slot log (was %u, now 128 DWORDs)\n", numdl + 1);
 #endif
                         }
                         break;
@@ -2085,7 +2101,7 @@ BOOLEAN HandleIO_NvmeMini(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK
                         // but warn if it seems suspiciously small
                         if (numDwords < 16) {
 #ifdef NVMENT_DBG
-                            ScsiDebugPrint(0, "NVMENT: WARNING - Small NUMDL=%u for log page 0x%02X\n", numdl, parameter);
+                            ScsiDebugPrint(0, "RDC NVMe driver for Windows: WARNING - Small NUMDL=%u for log page 0x%02X\n", numdl, parameter);
 #endif
                         }
                         break;
@@ -2093,7 +2109,7 @@ BOOLEAN HandleIO_NvmeMini(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK
 
                 if (!NvmeGetLogPageEx(DevExt, Srb, parameter, namespaceId, commandId, numDwords)) {
 #ifdef NVMENT_DBG
-                    ScsiDebugPrint(0, "NVMENT: NvmeGetLogPageEx failed\n");
+                    ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeGetLogPageEx failed\n");
 #endif
                     srbControl->ReturnCode = 1;  // Error
                     Srb->SrbStatus = SRB_STATUS_ERROR;
@@ -2121,6 +2137,21 @@ BOOLEAN HandleIO_NvmeMini(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK
 // queue management, Abort, Asynchronous Event Request, and the features the
 // driver owns (number of queues, event configuration, host memory buffer).
 //
+static BOOLEAN NvmeAdminMutatesMedia(IN UCHAR Opcode)
+{
+    switch (Opcode) {
+        case NVME_ADMIN_FORMAT_NVM:
+        case NVME_ADMIN_SANITIZE:
+        case NVME_ADMIN_NS_MGMT:
+        case NVME_ADMIN_NS_ATTACH:
+        case NVME_ADMIN_FW_COMMIT:
+        // The security protocol can complete an erase through Security Send.
+        case NVME_ADMIN_SECURITY_SEND:
+            return TRUE;
+    }
+    return FALSE;
+}
+
 BOOLEAN NvmeUserAdmin(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb, IN PNVME_PASS_THROUGH Pt)
 {
     PSRB_IO_CONTROL srbControl = (PSRB_IO_CONTROL)Srb->DataBuffer;
@@ -2161,7 +2192,7 @@ BOOLEAN NvmeUserAdmin(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb
     }
     if (!allowed || len > NVME_PAGE_SIZE || Srb->DataTransferLength < dataOffset + len || srbExt == NULL) {
 #ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: NvmeMini admin opcode %02X refused (FID %02X, %u bytes)\n", opc, fid, len);
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeMini admin opcode %02X refused (FID %02X, %u bytes)\n", opc, fid, len);
 #endif
         srbControl->ReturnCode = 1;
         return FALSE;
@@ -2196,7 +2227,7 @@ BOOLEAN NvmeUserAdmin(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb
         Pt->Completion[i] = 0;
     }
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: NvmeMini admin opcode %02X NSID %08X CDW10 %08X, %u bytes dir %u\n",
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeMini admin opcode %02X NSID %08X CDW10 %08X, %u bytes dir %u\n",
                    opc, c[1], c[10], len, Pt->Direction);
 #endif
     if (commandId & CID_NON_TAGGED_FLAG) {
@@ -2213,8 +2244,12 @@ BOOLEAN NvmeUserAdmin(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb
         srbControl->ReturnCode = 1;
         return FALSE;
     }
+    // Only commands that can alter media, namespace mapping or the
+    // controller's handling of writes supersede older issued writes.
+    srbExt->HpMutates = NvmeAdminMutatesMedia(opc);
     Srb->SrbStatus = SRB_STATUS_PENDING;
     srbControl->ReturnCode = 0;
+    if (DevExt->HpSerialize || DevExt->HpDraining) DevExt->Busy = TRUE;
     return TRUE;
 }
 
@@ -2232,7 +2267,7 @@ BOOLEAN HandleSmartGetVersion(
 
     if (Srb->DataTransferLength < requiredSize) {
 #ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: SMART_VERSION buffer too small (%u < %u)\n",
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: SMART_VERSION buffer too small (%u < %u)\n",
                        Srb->DataTransferLength, requiredSize);
 #endif
         Srb->SrbStatus = SRB_STATUS_DATA_OVERRUN;
@@ -2275,7 +2310,7 @@ BOOLEAN HandleSmartIdentify(
     requiredSize = sizeof(SRB_IO_CONTROL) + sizeof(SENDCMDINPARAMS) - 1;
     if (Srb->DataTransferLength < requiredSize) {
 #ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: IDENTIFY buffer too small for input (%u < %u)\n",
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: IDENTIFY buffer too small for input (%u < %u)\n",
                        Srb->DataTransferLength, requiredSize);
 #endif
         Srb->SrbStatus = SRB_STATUS_DATA_OVERRUN;
@@ -2286,7 +2321,7 @@ BOOLEAN HandleSmartIdentify(
     dataBufferSize = sizeof(SRB_IO_CONTROL) + sizeof(SENDCMDOUTPARAMS) + 512 - 1;
     if (Srb->DataTransferLength < dataBufferSize) {
 #ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: IDENTIFY buffer too small for output (%u < %u)\n",
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: IDENTIFY buffer too small for output (%u < %u)\n",
                        Srb->DataTransferLength, dataBufferSize);
 #endif
         Srb->SrbStatus = SRB_STATUS_DATA_OVERRUN;
@@ -2324,7 +2359,7 @@ BOOLEAN HandleSmartReadAttribs(
     requiredSize = sizeof(SRB_IO_CONTROL) + sizeof(SENDCMDINPARAMS) - 1;
     if (Srb->DataTransferLength < requiredSize) {
 #ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: READ_SMART_ATTRIBS buffer too small for input (%u < %u)\n",
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: READ_SMART_ATTRIBS buffer too small for input (%u < %u)\n",
                        Srb->DataTransferLength, requiredSize);
 #endif
         Srb->SrbStatus = SRB_STATUS_DATA_OVERRUN;
@@ -2335,7 +2370,7 @@ BOOLEAN HandleSmartReadAttribs(
     dataBufferSize = sizeof(SRB_IO_CONTROL) + sizeof(SENDCMDOUTPARAMS) + 512 - 1;
     if (Srb->DataTransferLength < dataBufferSize) {
 #ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: READ_SMART_ATTRIBS buffer too small for output (%u < %u)\n",
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: READ_SMART_ATTRIBS buffer too small for output (%u < %u)\n",
                        Srb->DataTransferLength, dataBufferSize);
 #endif
         Srb->SrbStatus = SRB_STATUS_DATA_OVERRUN;
@@ -2346,15 +2381,12 @@ BOOLEAN HandleSmartReadAttribs(
     // The completion handler will convert NVMe SMART to ATA SMART format
     if (!NvmeGetLogPage(DevExt, Srb, NVME_LOG_PAGE_SMART_HEALTH)) {
 #ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: Failed to submit Get Log Page for SMART attributes\n");
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: Failed to submit Get Log Page for SMART attributes\n");
 #endif
         return FALSE;
     }
 
-    // Mark SRB as pending - will be completed in interrupt handler
-    Srb->SrbStatus = SRB_STATUS_PENDING;
-    ScsiPortNotification(NextRequest, DevExt, NULL);
-    return TRUE;
+    return ScsiPending(DevExt, Srb, 1);
 }
 
 BOOLEAN HandleSmartEnableDisable(
@@ -2383,7 +2415,7 @@ BOOLEAN HandleSmartReturnStatus(
     requiredSize = sizeof(SRB_IO_CONTROL) + sizeof(SENDCMDOUTPARAMS) - 1;
     if (Srb->DataTransferLength < requiredSize) {
 #ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: RETURN_STATUS buffer too small (%u < %u)\n",
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: RETURN_STATUS buffer too small (%u < %u)\n",
                        Srb->DataTransferLength, requiredSize);
 #endif
         Srb->SrbStatus = SRB_STATUS_DATA_OVERRUN;
@@ -2413,7 +2445,7 @@ BOOLEAN HandleSmartReturnStatus(
     srbControl->ReturnCode = 0;
     Srb->SrbStatus = SRB_STATUS_SUCCESS;
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: RETURN_STATUS DONE\n");
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: RETURN_STATUS DONE\n");
 #endif
     return TRUE;
 }
@@ -2426,7 +2458,7 @@ BOOLEAN HandleIO_SCSIDISK(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK
     PSRB_IO_CONTROL srbControl;
 
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: HandleSmartIoctl called - DataTransferLength=%u\n",
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: HandleSmartIoctl called - DataTransferLength=%u\n",
                    Srb->DataTransferLength);
 #endif
 
@@ -2435,105 +2467,105 @@ BOOLEAN HandleIO_SCSIDISK(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK
     switch (srbControl->ControlCode) {
         case IOCTL_SCSI_PASS_THROUGH:
 #ifdef NVMENT_DBG
-            ScsiDebugPrint(0, "NVMENT: SCSIDISK IOCTL_SCSI_PASS_THROUGH\n");
+            ScsiDebugPrint(0, "RDC NVMe driver for Windows: SCSIDISK IOCTL_SCSI_PASS_THROUGH\n");
 #endif
             srbControl->ReturnCode = 1;
             return FALSE;
         case IOCTL_SCSI_MINIPORT:
 #ifdef NVMENT_DBG
-            ScsiDebugPrint(0, "NVMENT: SCSIDISK IOCTL_SCSI_MINIPORT\n");
+            ScsiDebugPrint(0, "RDC NVMe driver for Windows: SCSIDISK IOCTL_SCSI_MINIPORT\n");
 #endif
             srbControl->ReturnCode = 1;
             return FALSE;
         case IOCTL_SCSI_GET_INQUIRY_DATA:
 #ifdef NVMENT_DBG
-            ScsiDebugPrint(0, "NVMENT: SCSIDISK IOCTL_SCSI_GET_INQUIRY_DATA\n");
+            ScsiDebugPrint(0, "RDC NVMe driver for Windows: SCSIDISK IOCTL_SCSI_GET_INQUIRY_DATA\n");
 #endif
             srbControl->ReturnCode = 1;
             return FALSE;
         case IOCTL_SCSI_GET_CAPABILITIES:
 #ifdef NVMENT_DBG
-            ScsiDebugPrint(0, "NVMENT: SCSIDISK IOCTL_SCSI_GET_CAPABILITIES\n");
+            ScsiDebugPrint(0, "RDC NVMe driver for Windows: SCSIDISK IOCTL_SCSI_GET_CAPABILITIES\n");
 #endif
             srbControl->ReturnCode = 1;
             return FALSE;
         case IOCTL_SCSI_PASS_THROUGH_DIRECT:
 #ifdef NVMENT_DBG
-            ScsiDebugPrint(0, "NVMENT: SCSIDISK IOCTL_SCSI_PASS_THROUGH_DIRECT\n");
+            ScsiDebugPrint(0, "RDC NVMe driver for Windows: SCSIDISK IOCTL_SCSI_PASS_THROUGH_DIRECT\n");
 #endif
             srbControl->ReturnCode = 1;
             return FALSE;
         case IOCTL_SCSI_GET_ADDRESS:
 #ifdef NVMENT_DBG
-            ScsiDebugPrint(0, "NVMENT: SCSIDISK IOCTL_SCSI_GET_ADDRESS\n");
+            ScsiDebugPrint(0, "RDC NVMe driver for Windows: SCSIDISK IOCTL_SCSI_GET_ADDRESS\n");
 #endif
             srbControl->ReturnCode = 1;
             return FALSE;
         case IOCTL_SCSI_RESCAN_BUS:
 #ifdef NVMENT_DBG
-            ScsiDebugPrint(0, "NVMENT: SCSIDISK IOCTL_SCSI_RESCAN_BUS\n");
+            ScsiDebugPrint(0, "RDC NVMe driver for Windows: SCSIDISK IOCTL_SCSI_RESCAN_BUS\n");
 #endif
             srbControl->ReturnCode = 1;
             return FALSE;
         case IOCTL_SCSI_GET_DUMP_POINTERS:
 #ifdef NVMENT_DBG
-            ScsiDebugPrint(0, "NVMENT: SCSIDISK IOCTL_SCSI_GET_DUMP_POINTERS\n");
+            ScsiDebugPrint(0, "RDC NVMe driver for Windows: SCSIDISK IOCTL_SCSI_GET_DUMP_POINTERS\n");
 #endif
             srbControl->ReturnCode = 1;
             return FALSE;
         case IOCTL_SCSI_FREE_DUMP_POINTERS:
 #ifdef NVMENT_DBG
-            ScsiDebugPrint(0, "NVMENT: SCSIDISK IOCTL_SCSI_FREE_DUMP_POINTERS\n");
+            ScsiDebugPrint(0, "RDC NVMe driver for Windows: SCSIDISK IOCTL_SCSI_FREE_DUMP_POINTERS\n");
 #endif
             srbControl->ReturnCode = 1;
             return FALSE;
         case IOCTL_IDE_PASS_THROUGH:
 #ifdef NVMENT_DBG
-            ScsiDebugPrint(0, "NVMENT: SCSIDISK IOCTL_IDE_PASS_THROUGH\n");
+            ScsiDebugPrint(0, "RDC NVMe driver for Windows: SCSIDISK IOCTL_IDE_PASS_THROUGH\n");
 #endif
             srbControl->ReturnCode = 1;
             return FALSE;
         case IOCTL_SCSI_MINIPORT_SMART_VERSION:
 #ifdef NVMENT_DBG
-            ScsiDebugPrint(0, "NVMENT: SCSIDISK IOCTL_SCSI_MINIPORT_SMART_VERSION\n");
+            ScsiDebugPrint(0, "RDC NVMe driver for Windows: SCSIDISK IOCTL_SCSI_MINIPORT_SMART_VERSION\n");
 #endif
             return HandleSmartGetVersion(DevExt, Srb, srbControl);
         case IOCTL_SCSI_MINIPORT_IDENTIFY:
 #ifdef NVMENT_DBG
-            ScsiDebugPrint(0, "NVMENT: SCSIDISK IOCTL_SCSI_MINIPORT_IDENTIFY\n");
+            ScsiDebugPrint(0, "RDC NVMe driver for Windows: SCSIDISK IOCTL_SCSI_MINIPORT_IDENTIFY\n");
 #endif
             return HandleSmartIdentify(DevExt, Srb, srbControl);
         case IOCTL_SCSI_MINIPORT_READ_SMART_ATTRIBS:
 #ifdef NVMENT_DBG
-            ScsiDebugPrint(0, "NVMENT: IOCTL_SCSI_MINIPORT_READ_SMART_ATTRIBS\n");
+            ScsiDebugPrint(0, "RDC NVMe driver for Windows: IOCTL_SCSI_MINIPORT_READ_SMART_ATTRIBS\n");
 #endif
             return HandleSmartReadAttribs(DevExt, Srb, srbControl);
         case IOCTL_SCSI_MINIPORT_READ_SMART_THRESHOLDS:
 #ifdef NVMENT_DBG
-            ScsiDebugPrint(0, "NVMENT: SCSIDISK IOCTL_SCSI_MINIPORT_READ_SMART_THRESHOLDS\n");
+            ScsiDebugPrint(0, "RDC NVMe driver for Windows: SCSIDISK IOCTL_SCSI_MINIPORT_READ_SMART_THRESHOLDS\n");
 #endif
             srbControl->ReturnCode = 1;
             return FALSE;
         case IOCTL_SCSI_MINIPORT_ENABLE_SMART:
 #ifdef NVMENT_DBG
-            ScsiDebugPrint(0, "NVMENT: SCSIDISK IOCTL_SCSI_MINIPORT_ENABLE_SMART\n");
+            ScsiDebugPrint(0, "RDC NVMe driver for Windows: SCSIDISK IOCTL_SCSI_MINIPORT_ENABLE_SMART\n");
 #endif
             return HandleSmartEnableDisable(DevExt, Srb, srbControl, TRUE);
 
         case IOCTL_SCSI_MINIPORT_DISABLE_SMART:
 #ifdef NVMENT_DBG
-            ScsiDebugPrint(0, "NVMENT: SCSIDISK IOCTL_SCSI_MINIPORT_DISABLE_SMART\n");
+            ScsiDebugPrint(0, "RDC NVMe driver for Windows: SCSIDISK IOCTL_SCSI_MINIPORT_DISABLE_SMART\n");
 #endif
             return HandleSmartEnableDisable(DevExt, Srb, srbControl, FALSE);
         case IOCTL_SCSI_MINIPORT_RETURN_STATUS:
 #ifdef NVMENT_DBG
-            ScsiDebugPrint(0, "NVMENT: SCSIDISK IOCTL_SCSI_MINIPORT_RETURN_STATUS\n");
+            ScsiDebugPrint(0, "RDC NVMe driver for Windows: SCSIDISK IOCTL_SCSI_MINIPORT_RETURN_STATUS\n");
 #endif
             return HandleSmartReturnStatus(DevExt, Srb, srbControl);
 
         default:
 #ifdef NVMENT_DBG
-            ScsiDebugPrint(0, "NVMENT: SCSIDISK unknown IOCTL:%08X function:%03X\n", srbControl->ControlCode, (srbControl->ControlCode >> 2) & 0xFFF);
+            ScsiDebugPrint(0, "RDC NVMe driver for Windows: SCSIDISK unknown IOCTL:%08X function:%03X\n", srbControl->ControlCode, (srbControl->ControlCode >> 2) & 0xFFF);
 #endif
             srbControl->ReturnCode = 1;
             return FALSE;

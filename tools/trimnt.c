@@ -1,5 +1,5 @@
 /* trimnt <drive letter> : TRIM the free space of a volume on an AHCINT,
-   IDENT, MMCSDNT or NVMENT disk (Windows NT 3.1 - XP x64).
+   IDENT, MMCSDNT or RDC NVMe driver for Windows disk (Windows NT 3.1 - XP x64).
 
    Windows before 7 sends no TRIM/UNMAP. The drivers have a TRIM mode: while
    it is on, a write whose data is a given pattern, repeated, is not written
@@ -217,7 +217,7 @@ void start(void)
                 if (Miniport(port, &g_Drivers[d], g_Drivers[d].On, pattern, 4096)) break;
             }
             if (d == NDRV) {
-                w("Scsi"); wd(addr.PortNumber); w(": is no AHCINT / IDENT / MMCSDNT / NVMENT adapter with TRIM\r\n");
+                w("Scsi"); wd(addr.PortNumber); w(": is no AHCINT / IDENT / MMCSDNT / RDC NVMe driver for Windows adapter with TRIM\r\n");
                 ExitProcess(1);
             }
             Miniport(port, &g_Drivers[d], g_Drivers[d].Off, NULL, 0);
@@ -248,7 +248,7 @@ void start(void)
             if (!ok) CloseHandle(port);
         }
         if (g_Ports == 0) {
-            w("no AHCINT / IDENT / MMCSDNT / NVMENT adapter with TRIM found\r\n");
+            w("no AHCINT / IDENT / MMCSDNT / RDC NVMe driver for Windows adapter with TRIM found\r\n");
             ExitProcess(1);
         }
     }

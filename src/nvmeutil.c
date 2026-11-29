@@ -1,5 +1,5 @@
 //
-// utils.c - Utility functions for NVMENT driver
+// utils.c - Utility functions for the RDC NVMe driver for Windows
 //
 
 #include "nvment.h"
@@ -382,13 +382,13 @@ BOOLEAN ScsiParseSatCommand(
     // We only support PIO/UDMA Data-In protocol (read operations)
     if (protocol != SAT_PROTOCOL_PIO_DATA_IN && protocol != SAT_PROTOCOL_UDMA_DATA_IN && protocol != SAT_PROTOCOL_DEVICE_DIAGNOSTIC) {
 #ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: parse sat command unsupported protocol %02X\n", protocol);
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: parse sat command unsupported protocol %02X\n", protocol);
 #endif
         return FALSE;
     }
 
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: parse sat command %02X features %02X lbaMid %02X lbaHigh %02X\n", command, features, lbaMid, lbaHigh);
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: parse sat command %02X features %02X lbaMid %02X lbaHigh %02X\n", command, features, lbaMid, lbaHigh);
 #endif
     // Check if this is SMART READ DATA (0xB0 with feature 0xD0)
     if (command == ATA_SMART_CMD && features == ATA_SMART_READ_DATA &&
@@ -420,7 +420,7 @@ BOOLEAN ScsiParseSatCommand(
     }
 
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: FAIL parse sat command %02X features %02X lbaMid %02X lbaHigh %02X\n", command, features, lbaMid, lbaHigh);
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: FAIL parse sat command %02X features %02X lbaMid %02X lbaHigh %02X\n", command, features, lbaMid, lbaHigh);
 #endif
     // Not a supported SMART read command
     return FALSE;
@@ -656,7 +656,7 @@ UCHAR AllocatePrpListPage(IN PHW_DEVICE_EXTENSION DevExt)
             // Found free page
             DevExt->PrpListPageBitmap |= (1 << i);
 #ifdef NVMENT_DBG_TOOMUCH
-            ScsiDebugPrint(0, "NVMENT: Allocated PRP list page %d\n", i);
+            ScsiDebugPrint(0, "RDC NVMe driver for Windows: Allocated PRP list page %d\n", i);
 #endif
 
             // Track maximum PRP list pages used
@@ -670,7 +670,7 @@ UCHAR AllocatePrpListPage(IN PHW_DEVICE_EXTENSION DevExt)
     }
 
 #ifdef NVMENT_DBG_TOOMUCH
-    ScsiDebugPrint(0, "NVMENT: No free PRP list pages available\n");
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: No free PRP list pages available\n");
 #endif
     return 0xFF;  // No pages available
 }
@@ -684,7 +684,7 @@ VOID FreePrpListPage(IN PHW_DEVICE_EXTENSION DevExt, IN UCHAR pageIndex)
         DevExt->PrpListPageBitmap &= ~(1 << pageIndex);
         DevExt->CurrentPrpListPagesUsed--;
 #ifdef NVMENT_DBG_TOOMUCH
-        ScsiDebugPrint(0, "NVMENT: Freed PRP list page %d\n", pageIndex);
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: Freed PRP list page %d\n", pageIndex);
 #endif
     }
 }
@@ -741,9 +741,9 @@ BOOLEAN AllocateUncachedMemory(
     // Check if we have enough space
     if (alignedOffset + Size > DevExt->UncachedExtensionSize) {
 #ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: AllocateUncachedMemory - OUT OF MEMORY! Need %u bytes at offset %u, total %u\n",
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: AllocateUncachedMemory - OUT OF MEMORY! Need %u bytes at offset %u, total %u\n",
                        Size, alignedOffset, DevExt->UncachedExtensionSize);
-        ScsiDebugPrint(0, "NVMENT: AllocateUncachedMemory - Increase UNCACHED_EXTENSION_SIZE in nvment.h!\n");
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: AllocateUncachedMemory - Increase UNCACHED_EXTENSION_SIZE in nvment.h!\n");
 #endif
         return FALSE;
     }
@@ -760,7 +760,7 @@ BOOLEAN AllocateUncachedMemory(
     DevExt->UncachedExtensionOffset = alignedOffset + Size;
 
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: AllocateUncachedMemory - allocated %u bytes at offset %u (virt=%p phys=%08X%08X)\n",
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: AllocateUncachedMemory - allocated %u bytes at offset %u (virt=%p phys=%08X%08X)\n",
                    Size, alignedOffset, *VirtualAddress,
                    (ULONG)(PhysicalAddress->QuadPart >> 32),
                    (ULONG)(PhysicalAddress->QuadPart & 0xFFFFFFFF));
@@ -778,31 +778,334 @@ BOOLEAN IsNvmeDevice(UCHAR BaseClass, UCHAR SubClass, UCHAR ProgIf)
             ProgIf == PCI_PROGIF_NVME);
 }
 
-#ifdef NVMENT_NT31_COMPAT
+#if defined(NVMENT_NT31_COMPAT) || defined(NVMENT_W9X)
 //
-// PCI configuration mechanism #1 through the I/O ports, for a HAL without
-// PCI support (NT 3.1). On x86 the HAL maps I/O ports 1:1, so the port
-// number is the address the ScsiPort port functions take.
+// PCI configuration mechanism #1 through the x86 I/O ports.
 //
 #define PCI_CONFIG_ADDRESS_PORT         0xCF8
 #define PCI_CONFIG_DATA_PORT            0xCFC
 #define PCI_CONFIG_ENABLE               0x80000000UL
 
+#ifdef NVMENT_NT31_COMPAT
 static BOOLEAN g_PciProbed;
 static BOOLEAN g_PciViaPorts;
+#endif
 
-static VOID PciSelect(IN ULONG Bus, IN ULONG Slot, IN ULONG Offset)
+static ULONG PciSelect(IN ULONG Bus, IN ULONG Slot, IN ULONG Offset)
 {
     PCI_SLOT_NUMBER slot;
+    ULONG address;
 
     slot.u.AsULONG = Slot;
-    ScsiPortWritePortUlong((PULONG)PCI_CONFIG_ADDRESS_PORT,
-                           PCI_CONFIG_ENABLE | ((Bus & 0xFF) << 16) |
-                           ((ULONG)slot.u.bits.DeviceNumber << 11) |
-                           ((ULONG)slot.u.bits.FunctionNumber << 8) |
-                           (Offset & 0xFC));
+    address = PCI_CONFIG_ENABLE | ((Bus & 0xFF) << 16) |
+              ((ULONG)slot.u.bits.DeviceNumber << 11) |
+              ((ULONG)slot.u.bits.FunctionNumber << 8) | (Offset & 0xFC);
+#ifdef NVMENT_W9X
+    address |= (Offset & 0xF00) << 16;
+#endif
+    ScsiPortWritePortUlong((PULONG)PCI_CONFIG_ADDRESS_PORT, address);
+    return address;
 }
 #endif
+
+BOOLEAN NvmePciBarRelocated(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Bar0, IN ULONG Bar1)
+{
+    return (BOOLEAN)((Bar0 != DevExt->HpPciBar0 && (Bar0 & 0xFFFFFFF0)) ||
+                     (Bar1 != DevExt->HpPciBar1 && Bar1 != 0));
+}
+
+enum {
+    PciDsnUnavailable, PciDsnPresent
+};
+
+#ifdef NVMENT_W9X
+// Caller holds the CF8/CFC selector with interrupts masked.
+static ULONG NvmeReadPciPortDword(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Offset)
+{
+    PciSelect(DevExt->BusNumber, DevExt->SlotNumber, Offset);
+    return ScsiPortReadPortUlong((PULONG)PCI_CONFIG_DATA_PORT);
+}
+#endif
+
+static ULONG NvmeReadPciIdentityDword(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Offset,
+                                     IN ULONG ConfigLength)
+{
+    if (DevExt->VmdChildCfg != NULL) return ReadPciConfigDword(DevExt, Offset);
+#ifdef NVMENT_W9X
+    (VOID)ConfigLength;
+    return NvmeReadPciPortDword(DevExt, Offset);
+#else
+    if (Offset + sizeof(ULONG) > ConfigLength) return 0xFFFFFFFF;
+    return DevExt->HpPciConfig[Offset / sizeof(ULONG)];
+#endif
+}
+
+static BOOLEAN NvmeReadPciExtendedDword(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Offset,
+                                       IN ULONG ConfigLength, OUT PULONG Value)
+{
+    if (DevExt->VmdChildCfg == NULL) {
+#ifdef NVMENT_W9X
+        ULONG address = PciSelect(DevExt->BusNumber, DevExt->SlotNumber, Offset);
+
+        // Extended offsets use reserved selector bits on legacy chipsets.
+        if (ScsiPortReadPortUlong((PULONG)PCI_CONFIG_ADDRESS_PORT) != address) return FALSE;
+        *Value = ScsiPortReadPortUlong((PULONG)PCI_CONFIG_DATA_PORT);
+        return TRUE;
+#else
+        if (Offset + sizeof(ULONG) > ConfigLength) return FALSE;
+#endif
+    }
+    *Value = NvmeReadPciIdentityDword(DevExt, Offset, ConfigLength);
+    return TRUE;
+}
+
+static UCHAR NvmeReadPciDsn(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Id,
+                           IN ULONG ConfigLength, OUT ULONGLONG *Serial)
+{
+    ULONG offset = 0x100;
+    ULONG header, remaining = 64;
+
+#ifndef NVMENT_W9X
+    if (DevExt->VmdChildCfg == NULL && ConfigLength == 0x100) return PciDsnUnavailable;
+#endif
+
+    if (!NvmeReadPciExtendedDword(DevExt, offset, ConfigLength, &header)) return PciDsnUnavailable;
+    // A chipset can latch the extended selector bits but mirror base config.
+    if (DevExt->VmdChildCfg == NULL && header == Id) return PciDsnUnavailable;
+    if (!header) return PciDsnUnavailable;
+    while (remaining--) {
+        ULONG next = header >> 20;
+
+        if (header == 0xFFFFFFFF || !(header & 0xFFFF) || !(header & 0xF0000) ||
+            (next && (next < 0x100 || next == offset || (next & 3)))) {
+            return PciDsnUnavailable;
+        }
+        if ((header & 0xFFFF) == 3) {
+            ULONG low, high;
+
+            if (offset > 0xFF4 || (next > offset && next < offset + 12) ||
+                !NvmeReadPciExtendedDword(DevExt, offset + 4, ConfigLength, &low) ||
+                !NvmeReadPciExtendedDword(DevExt, offset + 8, ConfigLength, &high)) return PciDsnUnavailable;
+            *Serial = low | ((ULONGLONG)high << 32);
+            return *Serial && *Serial != ~(ULONGLONG)0 ? PciDsnPresent : PciDsnUnavailable;
+        }
+        if (!next) return PciDsnUnavailable;
+        offset = next;
+        if (!NvmeReadPciExtendedDword(DevExt, offset, ConfigLength, &header)) return PciDsnUnavailable;
+    }
+    return PciDsnUnavailable;
+}
+
+// On 9x direct PCI, the caller holds the selector throughout the check.
+static BOOLEAN NvmePciIdentity(IN PHW_DEVICE_EXTENSION DevExt, IN BOOLEAN Save)
+{
+    ULONG length = 0, id, subsystem, classRevision;
+    ULONGLONG serial = 0;
+    UCHAR dsn;
+
+    if (Save) {
+        DevExt->HpPciBaseIdsValid = FALSE;
+        DevExt->HpPciDsnState = PciDsnUnavailable;
+        DevExt->HpPciSerial = 0;
+    }
+#ifndef NVMENT_W9X
+    if (DevExt->VmdChildCfg == NULL) {
+        ULONG requested = sizeof(DevExt->HpPciConfig);
+        if (!Save && DevExt->HpPciDsnState == PciDsnUnavailable) {
+            requested = 0x100;
+        }
+        length = GetPciConfig(DevExt, DevExt->BusNumber, DevExt->SlotNumber,
+                              DevExt->HpPciConfig, requested);
+        // Older ScsiPort/HAL combinations can reject the larger request.
+        if (Save && length < 0x100) {
+            requested = 0x100;
+            length = GetPciConfig(DevExt, DevExt->BusNumber, DevExt->SlotNumber,
+                                  DevExt->HpPciConfig, requested);
+        }
+        if (length > requested) return FALSE;
+    }
+#endif
+    id = NvmeReadPciIdentityDword(DevExt, PCI_VENDOR_ID_OFFSET, length);
+    if ((id & 0xFFFF) == 0xFFFF ||
+        id != (((ULONG)DevExt->DeviceId << 16) | DevExt->VendorId)) return FALSE;
+    // Discovery already recorded VID/DID. Use that pair if the separate
+    // identity snapshot could not read the remaining base IDs.
+    if (!Save && !DevExt->HpPciBaseIdsValid) return TRUE;
+    subsystem = NvmeReadPciIdentityDword(DevExt, PCI_SUBSYSTEM_VENDOR_ID_OFFSET, length);
+    classRevision = NvmeReadPciIdentityDword(DevExt, PCI_REVISION_ID_OFFSET, length);
+    if ((subsystem & 0xFFFF) == 0xFFFF ||
+        subsystem != (((ULONG)DevExt->SubsystemId << 16) | DevExt->SubsystemVendorId) ||
+        classRevision == 0xFFFFFFFF) return FALSE;
+    if (!Save) {
+        if (classRevision != DevExt->HpPciClassRevision) return FALSE;
+        if (DevExt->HpPciDsnState == PciDsnUnavailable) return TRUE;
+    }
+
+    dsn = NvmeReadPciDsn(DevExt, id, length, &serial);
+    if (Save) {
+        DevExt->HpPciBaseIdsValid = TRUE;
+        DevExt->HpPciClassRevision = classRevision;
+        if (dsn == PciDsnPresent) {
+            DevExt->HpPciDsnState = dsn;
+            DevExt->HpPciSerial = serial;
+        }
+        return TRUE;
+    }
+    return (BOOLEAN)(dsn == PciDsnPresent && serial == DevExt->HpPciSerial);
+}
+
+static USHORT NvmeFencedCommand(IN USHORT Command)
+{
+    return (USHORT)((Command & ~PCI_ENABLE_BUS_MASTER) | PCI_INTERRUPT_DISABLE);
+}
+
+#ifdef NVMENT_W9X
+enum {
+    PciPortRead, PciPortWrite, PciPortFence, PciPortSaveIdentity, PciPortCheckIdentity
+};
+
+static BOOLEAN NvmePciPortWriteMatches(IN PHW_DEVICE_EXTENSION DevExt)
+{
+    ULONG bar0 = NvmeReadPciPortDword(DevExt, PCI_BASE_ADDRESS_0);
+    ULONG bar1 = 0;
+
+    if ((DevExt->HpPciBar0 & 0x6) == 0x4) bar1 = NvmeReadPciPortDword(DevExt, PCI_BASE_ADDRESS_1);
+    // Recovery may restore reset BARs. Only the COMMAND fence may write
+    // after relocation.
+    return (BOOLEAN)(bar0 != 0xFFFFFFFF && bar1 != 0xFFFFFFFF &&
+                     !NvmePciBarRelocated(DevExt, bar0, bar1));
+}
+
+// SCSIPORT.PDR's PCI bus-data services enter Configuration Manager. Recovery
+// runs inside IOS callbacks, where those services can block pending I/O.
+// After a successful probe, all 9x PCI config word/dword accesses for this
+// adapter use these ports. Mask interrupts across the cycles and restore
+// both the shared selector and interrupt state.
+static ULONG NvmeAccessPciPorts(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Offset,
+                                IN ULONG Width, IN UCHAR Operation, IN ULONG Value)
+{
+    ULONG flags, savedAddress;
+    BOOLEAN refused = FALSE;
+    PULONG address = (PULONG)PCI_CONFIG_ADDRESS_PORT;
+    PULONG data = (PULONG)PCI_CONFIG_DATA_PORT;
+    PUSHORT word = (PUSHORT)(PCI_CONFIG_DATA_PORT + (Offset & 2));
+
+#ifdef _MSC_VER
+    __asm {
+        pushfd
+        pop flags
+        cli
+    }
+#else
+    __asm__ volatile("pushfl; popl %0; cli" : "=r"(flags) : : "memory");
+#endif
+    savedAddress = ScsiPortReadPortUlong(address);
+    switch (Operation) {
+    case PciPortSaveIdentity:
+    case PciPortCheckIdentity:
+        Value = NvmePciIdentity(DevExt, (BOOLEAN)(Operation == PciPortSaveIdentity));
+        break;
+    case PciPortRead:
+        PciSelect(DevExt->BusNumber, DevExt->SlotNumber, Offset);
+        Value = Width == sizeof(USHORT) ? ScsiPortReadPortUshort(word) : ScsiPortReadPortUlong(data);
+        break;
+    case PciPortFence:
+    case PciPortWrite:
+        refused = (BOOLEAN)(!NvmePciIdentity(DevExt, FALSE) ||
+                            (Operation == PciPortWrite && !NvmePciPortWriteMatches(DevExt)));
+        if (refused) {
+            Value = FALSE;
+            break;
+        }
+        PciSelect(DevExt->BusNumber, DevExt->SlotNumber, Offset);
+        if (Operation == PciPortFence) {
+            USHORT command = ScsiPortReadPortUshort(word);
+            if (command != 0xFFFF && (command & PCI_ENABLE_BUS_MASTER)) {
+                ScsiPortWritePortUshort(word, NvmeFencedCommand(command));
+                command = ScsiPortReadPortUshort(word);
+            }
+            Value = (command != 0xFFFF && !(command & PCI_ENABLE_BUS_MASTER));
+        } else {
+            if (Width == sizeof(USHORT)) ScsiPortWritePortUshort(word, (USHORT)Value);
+            else ScsiPortWritePortUlong(data, Value);
+            Value = TRUE;
+        }
+        break;
+    }
+    ScsiPortWritePortUlong(address, savedAddress);
+#ifdef _MSC_VER
+    __asm {
+        push flags
+        popfd
+    }
+#else
+    __asm__ volatile("pushl %0; popfl" : : "r"(flags) : "cc", "memory");
+#endif
+    if (refused && !DevExt->HpPciWriteRefused) {
+        DevExt->HpPciWriteRefused = TRUE;
+        ScsiDebugPrint(1, "RDC NVMe driver for Windows: PCI recovery write refused (bus %u slot %u offset %02X)\n",
+                       DevExt->BusNumber, DevExt->SlotNumber, Offset);
+    }
+    return Value;
+}
+
+BOOLEAN NvmeProbeRecoveryPci(IN PHW_DEVICE_EXTENSION DevExt)
+{
+    return (BOOLEAN)(NvmeAccessPciPorts(DevExt, PCI_VENDOR_ID_OFFSET, sizeof(ULONG), PciPortRead, 0) ==
+                     (((ULONG)DevExt->DeviceId << 16) | DevExt->VendorId) &&
+                     NvmeAccessPciPorts(DevExt, PCI_BASE_ADDRESS_0, sizeof(ULONG), PciPortRead, 0) ==
+                     DevExt->HpPciBar0);
+}
+#endif
+
+VOID NvmeSavePciIdentity(IN PHW_DEVICE_EXTENSION DevExt)
+{
+#ifdef NVMENT_W9X
+    if (DevExt->HpPciViaPorts) {
+        NvmeAccessPciPorts(DevExt, 0, 0, PciPortSaveIdentity, 0);
+    } else
+#endif
+    {
+#ifdef NVMENT_W9X
+        if (DevExt->VmdChildCfg == NULL) return;
+#endif
+        NvmePciIdentity(DevExt, TRUE);
+    }
+    if (DevExt->HpPciDsnState == PciDsnUnavailable) {
+        ScsiDebugPrint(1, "RDC NVMe driver for Windows: PCI DSN unavailable, using %s (bus %u slot %u)\n",
+                       DevExt->HpPciBaseIdsValid ? "base IDs" : "vendor/device IDs",
+                       DevExt->BusNumber, DevExt->SlotNumber);
+    }
+}
+
+BOOLEAN NvmePciIdentityMatches(IN PHW_DEVICE_EXTENSION DevExt)
+{
+#ifdef NVMENT_W9X
+    if (DevExt->HpPciViaPorts) {
+        return (BOOLEAN)NvmeAccessPciPorts(DevExt, 0, 0, PciPortCheckIdentity, 0);
+    }
+    if (DevExt->VmdChildCfg == NULL) return FALSE;
+#endif
+    return NvmePciIdentity(DevExt, FALSE);
+}
+
+BOOLEAN NvmeFencePci(IN PHW_DEVICE_EXTENSION DevExt)
+{
+    USHORT command;
+
+    if (!NVME_RECOVERY_PCI(DevExt)) return FALSE;
+#ifdef NVMENT_W9X
+    if (DevExt->HpPciViaPorts) {
+        return (BOOLEAN)NvmeAccessPciPorts(DevExt, PCI_COMMAND_OFFSET, sizeof(USHORT), PciPortFence, 0);
+    }
+#endif
+    command = ReadPciConfigWord(DevExt, PCI_COMMAND_OFFSET);
+    if (command == 0xFFFF || !NvmePciIdentityMatches(DevExt)) return FALSE;
+    if (!(command & PCI_ENABLE_BUS_MASTER)) return TRUE;
+    WritePciConfigWord(DevExt, PCI_COMMAND_OFFSET, NvmeFencedCommand(command));
+    command = ReadPciConfigWord(DevExt, PCI_COMMAND_OFFSET);
+    return (BOOLEAN)(command != 0xFFFF && !(command & PCI_ENABLE_BUS_MASTER));
+}
 
 //
 // PciProbeAccess - Once per driver: does config space have to go through the ports?
@@ -831,7 +1134,7 @@ VOID PciProbeAccess(IN PHW_DEVICE_EXTENSION DevExt)
     ScsiPortWritePortUlong((PULONG)PCI_CONFIG_ADDRESS_PORT, save);
 
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: PCI: no HAL config access, mechanism #1 %s\n",
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: PCI: no HAL config access, mechanism #1 %s\n",
                    g_PciViaPorts ? "used" : "not found");
 #endif
 #else
@@ -855,6 +1158,7 @@ ULONG GetPciConfig(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Bus, IN ULONG Slot, 
         if ((dw[0] & 0xFFFF) == 0xFFFF) {
             return 0;
         }
+        if (Length > 256) Length = 256;
         for (i = 1; i < Length / sizeof(ULONG); i++) {
             PciSelect(Bus, Slot, i * sizeof(ULONG));
             dw[i] = ScsiPortReadPortUlong((PULONG)PCI_CONFIG_DATA_PORT);
@@ -894,6 +1198,11 @@ USHORT ReadPciConfigWord(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Offset)
         ULONG v = ScsiPortReadRegisterUlong((PULONG)(DevExt->VmdChildCfg + (Offset & ~3UL)));
         return (USHORT)(v >> ((Offset & 2) * 8));
     }
+#ifdef NVMENT_W9X
+    if (DevExt->HpPciViaPorts) {
+        return (USHORT)NvmeAccessPciPorts(DevExt, Offset, sizeof(USHORT), PciPortRead, 0);
+    }
+#endif
     memset(buffer, 0xFF, sizeof(buffer));
     GetPciConfig(DevExt, DevExt->BusNumber, DevExt->SlotNumber, buffer, 256);
     return *(USHORT*)&((PUCHAR)buffer)[Offset];
@@ -911,6 +1220,11 @@ ULONG ReadPciConfigDword(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Offset)
         ULONG v = ScsiPortReadRegisterUlong((PULONG)(DevExt->VmdChildCfg + (Offset & ~3UL)));
         return v;
     }
+#ifdef NVMENT_W9X
+    if (DevExt->HpPciViaPorts) {
+        return NvmeAccessPciPorts(DevExt, Offset, sizeof(ULONG), PciPortRead, 0);
+    }
+#endif
     memset(buffer, 0xFF, sizeof(buffer));
     GetPciConfig(DevExt, DevExt->BusNumber, DevExt->SlotNumber, buffer, 256);
     return *(ULONG*)&((PUCHAR)buffer)[Offset];
@@ -939,6 +1253,12 @@ VOID WritePciConfigWord(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Offset, IN USHO
     PciSelect(DevExt->BusNumber, DevExt->SlotNumber, Offset);
     ScsiPortWritePortUshort((PUSHORT)(PCI_CONFIG_DATA_PORT + (Offset & 2)), Value);
 #else
+#ifdef NVMENT_W9X
+    if (DevExt->HpPciViaPorts) {
+        NvmeAccessPciPorts(DevExt, Offset, sizeof(USHORT), PciPortWrite, Value);
+        return;
+    }
+#endif
     ScsiPortSetBusDataByOffset(
         (PVOID)DevExt,
         PCIConfiguration,
@@ -966,6 +1286,12 @@ VOID WritePciConfigDword(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Offset, IN ULO
     PciSelect(DevExt->BusNumber, DevExt->SlotNumber, Offset);
     ScsiPortWritePortUlong((PULONG)PCI_CONFIG_DATA_PORT, Value);
 #else
+#ifdef NVMENT_W9X
+    if (DevExt->HpPciViaPorts) {
+        NvmeAccessPciPorts(DevExt, Offset, sizeof(ULONG), PciPortWrite, Value);
+        return;
+    }
+#endif
     ScsiPortSetBusDataByOffset(
         (PVOID)DevExt,
         PCIConfiguration,

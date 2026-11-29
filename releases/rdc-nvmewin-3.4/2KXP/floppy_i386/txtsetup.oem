@@ -1,0 +1,86 @@
+#
+# TXTSETUP.OEM - RDC NVMe driver for Windows (2000/XP) text-mode setup
+#
+# nvme2k by DominBear (Dominik Behr); NVMENT by ages2001, based on nvme2k
+#
+# This file is used during text-mode setup to install the NVMe driver
+# for boot from NVMe controllers.
+#
+
+[Disks]
+
+# <description> is a descriptive name for a disk, used when
+#   prompting for the disk
+# <tagfile> is a file whose presence allows setup to recognize
+#   that the disk is inserted.
+# <directory> is where the files are located on the disk.
+
+d1 = "RDC NVMe driver for Windows disk", \disk1, \
+
+
+[Defaults]
+
+# This section lists the default selection for the 'scsi' component.
+
+scsi = nvmewin
+
+
+[scsi]
+
+# <id> is the unique string for the option
+# <description> is a text string, presented to the user in a menu
+# <key_name> gives the name of the key to be created for the component in
+#   HKEY_LOCAL_MACHINE\ControlSet001\Services
+
+nvmewin = "NVMe Storage Controller (RDC)", nvmewin
+
+
+[HardwareIds.scsi.nvmewin]
+
+# This section lists the hardware IDs of devices that this driver supports.
+# NVMe devices use PCI class code 01/08/02:
+#   Class 01 = Mass Storage Controller
+#   Subclass 08 = Non-Volatile Memory controller
+#   Programming Interface 02 = NVM Express
+
+id = "PCI\CC_010802", "nvmewin"
+id = "PCI\VEN_8086&DEV_201D", "nvmewin"
+id = "PCI\VEN_8086&DEV_28C0", "nvmewin"
+id = "PCI\VEN_8086&DEV_28C1", "nvmewin"
+id = "PCI\VEN_8086&DEV_467F", "nvmewin"
+id = "PCI\VEN_8086&DEV_4C3D", "nvmewin"
+id = "PCI\VEN_8086&DEV_A77F", "nvmewin"
+id = "PCI\VEN_8086&DEV_7D0B", "nvmewin"
+id = "PCI\VEN_8086&DEV_AD0B", "nvmewin"
+id = "PCI\VEN_8086&DEV_9A0B", "nvmewin"
+id = "PCI\VEN_8086&DEV_B60B", "nvmewin"
+id = "PCI\VEN_8086&DEV_B06F", "nvmewin"
+id = "PCI\VEN_8086&DEV_B07F", "nvmewin"
+id = "PCI\VEN_8086&DEV_D70B", "nvmewin"
+id = "PCI\VEN_8086&DEV_D73B", "nvmewin"
+
+
+[Files.scsi.nvmewin]
+
+# <file_type> is one of driver, port, class, dll, hal, inf, or detect.
+# <source_disk> identifies where the file is to be copied from, and must
+#   match an entry in the [Disks] section.
+# <filename> is the name of the file.
+
+driver = d1, nvmewin.sys, nvmewin
+inf    = d1, nvmewin.inf
+dll    = d1, nvmewpp.dll
+
+
+[Config.scsi.nvmewin]
+
+# This section specifies values to be set in the registry for
+# this component option. <key_name> is relative to the services node
+# for this device; empty means the services node itself.
+
+value = "", Tag, REG_DWORD, 33
+value = "", Type, REG_DWORD, 1
+value = "", Start, REG_DWORD, 0
+value = "", Group, REG_SZ, "SCSI Miniport"
+value = "", ErrorControl, REG_DWORD, 1
+value = Parameters\PnpInterface, 5, REG_DWORD, 1

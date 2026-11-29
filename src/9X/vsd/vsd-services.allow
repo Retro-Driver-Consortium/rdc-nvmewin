@@ -1,0 +1,9 @@
+# vsd-services.allow - the VxD services NVMEWVSD.VXD may call (xHCI98's
+# design record 30, section 6.4; check-vsd.ps1). One row per service: its
+# dword (device id in the high word, ordinal in the low), the name, and
+# where the value is read (vsd_vmm.h has the citation). A service not
+# listed fails the gate; a row no call uses fails it too.
+# From xHCI98 3.6.0.0, src/vsd/vsd-services.allow (now BSD-3-Clause; see
+# LICENSE at the top of the repository).
+0x00010061  VMM _CopyPageTable    VMM.H 1521 (VMM device 1)
+0x00100007  IOS IOS_Register      IOS.H 162 (BLOCKDEV_DEVICE_ID 0x10)

@@ -1,5 +1,5 @@
 //
-// utils.h - Utility functions for NVMENT driver
+// utils.h - Utility functions for the RDC NVMe driver for Windows
 //
 
 #ifndef _NVMEUTIL_H_

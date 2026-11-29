@@ -31,7 +31,7 @@ VOID  ScsiPortWriteRegisterUlong(PULONG Register, ULONG Value);
 //#define NVMENT_DBG_EXTRA
 // uncomment to enable debugging and logging
 /* for debug messages use
- * ScsiDebugPrint(0, "NVMENT: ...\n");
+ * ScsiDebugPrint(0, "RDC NVMe driver for Windows: ...\n");
  * it seems only level 0 messages are displayed, possibly registry changes are needed
  * #define NVMENT_DBG_STATS
  */
@@ -92,7 +92,7 @@ VOID  ScsiPortWriteRegisterUlong(PULONG Register, ULONG Value);
 #endif
 
 //
-// Windows 95/98/Me (NVMENT_W9X, nvment9x.mpd): the NT 4.0 interface of
+// Windows 95/98/Me (NVMENT_W9X, NVMEW9X.MPD): the NT 4.0 interface of
 // SCSIPORT.PDR. Registers are mapped with the VMM's _MapPhysToLinear,
 // requests go one at a time per LU, and completions are polled (Fast
 // Polling) unless "IRQ=1" is given.
@@ -102,6 +102,11 @@ VOID  ScsiPortWriteRegisterUlong(PULONG Register, ULONG Value);
 #error NVMENT_W9X is the NT 4.0 interface
 #endif
 PVOID __cdecl NvmeMapPhysToLinear(ULONG PhysAddr, ULONG nBytes, ULONG Flags);
+ULONG __cdecl NvmeCopyPageTable(ULONG LinPgNum, ULONG nPages, PULONG PageBuf, ULONG Flags);
+// x86 pages and page-table entries, as VMM's _CopyPageTable gives them
+#define NVMENT_X86_PAGE_SHIFT           12
+#define NVMENT_X86_PAGE_MASK            0x00000FFFUL
+#define NVMENT_X86_PTE_PRESENT          0x00000001UL
 #endif
 
 #ifndef FIELD_OFFSET
@@ -152,8 +157,19 @@ PVOID __cdecl NvmeMapPhysToLinear(ULONG PhysAddr, ULONG nBytes, ULONG Flags);
 #define NVMENT_POLL_INTERVAL_USEC       1
 #define NVMENT_POLL_STEP(elapsed, reads) { if ((elapsed) >= NVMENT_POLL_SPINS) ScsiPortStallExecution(NVMENT_POLL_INTERVAL_USEC); (elapsed) += NVMENT_POLL_INTERVAL_USEC + (reads); }
 #define NVMENT_WATCHDOG_USEC            100000  // interrupt watchdog while commands are outstanding
-#define NVMENT_HOTPLUG_USEC             1000000 // HOTPLUG=1: controller checked this often
+#define NVMENT_HOTPLUG_USEC             1000000 // controller checked this often (unless HOTPLUG=0)
+#define NVMENT_HOTPLUG_GRACE_USEC       3000000 // nominal hold from link-loss detection
+#define NVMENT_HOTPLUG_SETUP_POLL_USEC  10000   // pending setup/SHN poll cadence
+#define NVMENT_HOTPLUG_CACHE_USEC        500000  // SHN before resetting a responsive controller
+#define NVMENT_PORT_SHUTDOWN_USEC        1000000 // SHN budget during Stop/SaveState
+#define NVMENT_HOTPLUG_TICK_STALL_USEC  2000    // probe and FIFO stall budget
+#define NVMENT_HOTPLUG_ADMIN_STALL_USEC 10000   // timer stall budget when an admin CID is pending
+#define NVMENT_HOTPLUG_ADMIN_TIMEOUT_USEC 500000 // per-command recovery timeout across ticks
+#define NVMENT_HOTPLUG_RETRY_MAX_USEC   32000000
+#define NVMENT_HOTPLUG_SETUP_USEC       50000   // stall budget for the synchronous port reset
 #define NVMENT_HOTPLUG_NS_TICKS         2       // ... and the namespace list every so many checks
+#define NVMENT_POLL_DRAIN_TICKS         100     // watchdog ticks the timer polls after the switch to Fast Polling
+#define NVMENT_AER_LOG_TICKS            5       // an event's log page read unanswered after so many checks: events end
 #define NVMENT_APST_MAX_LATENCY_US      100000  // APST: deepest state with an exit latency up to 100 ms
 #define NVMENT_HMB_MAX_MB               64      // host memory buffer: at most this, and 1/16 of the RAM
 #define NVMENT_HMB_CHUNK                0x400000 // largest piece asked for at once (4 MB)
@@ -210,6 +226,17 @@ typedef struct _NVME_SRB_EXTENSION {
     UCHAR MetaPage;                 // page holding the metadata of a namespace with MS != 0 (0xFF if none)
     UCHAR Bounced;                  // data through DevExt->XBounce (9x)
     UCHAR Reserved;
+    PSCSI_REQUEST_BLOCK HpNext;     // issued list or held FIFO, exclusively
+    PSCSI_REQUEST_BLOCK *HpIssuedLink;
+    PSCSI_REQUEST_BLOCK HpAbort;    // abort waiting for this issued request to be quiesced
+    ULONG HpStartedMs;
+    ULONGLONG HpFirstLba;
+    ULONGLONG HpLastLba;
+    USHORT HpDsmRanges;
+    UCHAR HpOpcode;                // read, write, flush, verify or unknown
+    BOOLEAN HpMutates;             // a submitted command can change this namespace
+    BOOLEAN HpSuperseded;          // later media changes make this write unsafe to replay
+    BOOLEAN HpReplayWrite;         // keep a resubmitted NVMe WRITE a WRITE
 } NVME_SRB_EXTENSION, *PNVME_SRB_EXTENSION;
 
 //
@@ -220,6 +247,7 @@ typedef struct _NVME_SRB_EXTENSION {
 #define ADMIN_KIND_USER                 1   // IDENTIFY / GET LOG PAGE from userspace via NvmeMini
 #define ADMIN_CID_SYNC                  0xFFFC  // synchronous command, polled by NvmeAdminSync
 #define ADMIN_CID_AER                   0xFFFB  // Asynchronous Event Request, always outstanding
+#define ADMIN_CID_AER_LOG               0xFFFA  // the log page of an event, read without waiting
 
 //
 // Admin Command IDs for shutdown sequence (special, non-colliding values)
@@ -236,16 +264,21 @@ typedef struct _NVME_LUN {
     ULONG BlockSize;                                // from the LBA format in use
     PSCSI_REQUEST_BLOCK NonTaggedInFlight;          // ScsiPort sends one untagged request per LU
     BOOLEAN Thin;                                   // NSFEAT thin provisioning
+    UCHAR NativeLbaShift;                           // Identify LBAF.LBADS
     UCHAR BlockShift;                               // log2(BlockSize)
     BOOLEAN SensePending;                           // sense kept for REQUEST SENSE (no autosense)
     UCHAR LbaShift;                                 // 4K=1: SCSI block = 2^LbaShift namespace blocks
     UCHAR Sense[18];                                // fixed format
     UCHAR Reserved2[2];
+    ULONGLONG NativeSize;                           // unrounded NSZE, also with 4K=1
+    UCHAR NativeFormat;                             // FLBAS of the last Identify
+    UCHAR Protection;                              // DPS of the last Identify
     ULONG GoneNsid;                                 // the namespace this LUN had, while it is away
-    ULONGLONG GoneSize;                             // ... and its NSZE
     USHORT MetaSize;                                // MS: metadata bytes per namespace block, kept in MetaPage
     BOOLEAN PiAct;                                  // protection information inserted/stripped by the controller (PRACT)
     UCHAR Reserved3;
+    UCHAR Nguid[16];                                // the namespace's NGUID and EUI64 (zero where it has none)
+    UCHAR Eui64[8];
 } NVME_LUN, *PNVME_LUN;
 
 //
@@ -443,7 +476,6 @@ typedef struct _HW_DEVICE_EXTENSION {
     BOOLEAN TimerArmed;                             // interrupt watchdog armed
     ULONG MissedInterrupts;                         // watchdog found completions no interrupt reported
     BOOLEAN ResourcesAllocated;                     // queues and PRP pool carved out of the uncached extension
-    BOOLEAN RequestsFlushed;                        // NvmeReinitialize returned outstanding requests
     BOOLEAN SyncDone;                               // NvmeAdminSync completion
     UCHAR Reserved7;
     USHORT SyncStatus;                              // ... its status (Status >> 1)
@@ -455,6 +487,52 @@ typedef struct _HW_DEVICE_EXTENSION {
     UCHAR HpTicks;                                  // checks since the namespace list was read
     BOOLEAN HpNamespaces;                           // HOTPLUG=1: namespaces come and go
     ULONG TimerUsec;                                // interval of the timer armed
+    ULONG HpGraceUsec;                              // zero unless controller-drop recovery is pending
+    ULONG HpSetupUsec;                              // stall budget for this timer's setup attempt
+    BOOLEAN HpSettingUp;
+    ULONG HpPciBar0, HpPciBar1;
+    ULONG HpPciClassRevision;
+    ULONGLONG HpPciSerial;
+    UCHAR HpPciDsnState;
+    BOOLEAN HpPciBaseIdsValid;
+#ifdef NVMENT_W9X
+    BOOLEAN HpPciViaPorts;
+    BOOLEAN HpPciWriteRefused;
+#else
+    ULONG HpPciConfig[1024];
+#endif
+    ULONG HpRetryDelayUsec, HpRetryLeftUsec;
+    PSCSI_REQUEST_BLOCK HpPolling;
+    ULONG HpWrites[NVMENT_MAX_LUNS], HpTotalWrites;
+    BOOLEAN HpTimerSetup;
+    BOOLEAN HpSetupYield;                           // setup is waiting, rather than failed
+    BOOLEAN HpAdminPending;                         // setup owns ADMIN_CID_SYNC across calls
+    ULONG HpAdminStartedUsec;
+    BOOLEAN HpCacheWaiting;                         // waiting for SHST before clearing EN
+    ULONG HpCacheStartedUsec;
+    ULONG HpSetupPreviousTransfer;
+    ULONG HpSetupStage, HpQueueStage, HpQueuesWanted;
+    ULONG HpNsCursor, HpNsCount;
+    ULONG HpNsIds[NVMENT_MAX_LUNS * 2];
+    BOOLEAN HpNsRetry;
+    BOOLEAN HpSetupFailed;                          // a polled admin command timed out in setup
+    ULONG HpTimerMs;                                // nominal elapsed ScsiPort timer intervals
+    ULONG HpRecoveryUsec;
+
+    BOOLEAN HpPortStopped;                          // ScsiPort suspended timer-driven recovery
+    BOOLEAN HpDmaStopped;                          // old I/O queues have been disabled
+    BOOLEAN HpRecovering;                          // old commands may still own DMA buffers
+    BOOLEAN HpOffline;                             // old SRBs retired; only identity-verified setup can revive it
+    BOOLEAN HpDrainActive;                         // avoid recursive FIFO dispatch
+    BOOLEAN HpRetryHead;
+    UCHAR HpRetireStatus;                          // no replay after expiry or bus reset
+    BOOLEAN HpSerialize;                           // HOTPLUG=2
+    BOOLEAN HpWriteThrough;                        // HOTPLUG=2 or FUA=1
+    BOOLEAN HpSetupFinal;                          // recovery deadline reached
+    BOOLEAN HpDraining;                            // preserve order until the recovery FIFO drains
+    PSCSI_REQUEST_BLOCK HpIssued;
+    PSCSI_REQUEST_BLOCK HpHead;
+    PSCSI_REQUEST_BLOCK HpTail;
     ULONG HpElapsed;                                // microseconds since the last hot-plug check
 
     // Asynchronous events and administration
@@ -462,6 +540,10 @@ typedef struct _HW_DEVICE_EXTENSION {
     BOOLEAN AerOn;                                  // an Asynchronous Event Request is kept outstanding
     BOOLEAN AerOutstanding;
     BOOLEAN AerLogPending;                          // an event came in: its log page is read by the timer
+    BOOLEAN AerLogInFlight;                         // ... asked for (ADMIN_CID_AER_LOG), into PRP pool page AerLogPage
+    UCHAR AerLogPage;
+    ULONG AerLogTicks;                              // timer checks the read has been outstanding
+    ULONG PollDrainTicks;                           // timer polls left after the switch to Fast Polling
     UCHAR AerType;
     UCHAR AerInfo;
     UCHAR AerLog;
@@ -519,6 +601,13 @@ typedef struct _HW_DEVICE_EXTENSION {
     ULONG VmdMapBus;
     VMD_DOMAIN Vmd;
     BOOLEAN RemapNoConfig;                          // Intel RST remapped NVMe: no configuration space of its own
+    // Which drive this is, compared after every reset (NvmeReinitialize):
+    // another drive in its place fails the adapter for good (Replaced)
+    BOOLEAN IdentityKnown;                          // set up once: there is an identity to compare
+    BOOLEAN Replaced;                               // another drive answered after a reset
+    BOOLEAN IdentityHeld;                           // Prev* hold the identity a recovery still has to match
+    ULONG PrevLunCount;
+    NVME_LUN PrevLuns[NVMENT_MAX_LUNS];             // original LUN positions, including holes
 } HW_DEVICE_EXTENSION, *PHW_DEVICE_EXTENSION;
 
 // nvmevmd.c
@@ -566,6 +655,10 @@ BOOLEAN HwAdapterState(
 // Helper functions
 //
 BOOLEAN IsNvmeDevice(UCHAR BaseClass, UCHAR SubClass, UCHAR ProgIf);
+VOID NvmeSavePciIdentity(IN PHW_DEVICE_EXTENSION DevExt);
+BOOLEAN NvmePciIdentityMatches(IN PHW_DEVICE_EXTENSION DevExt);
+BOOLEAN NvmePciBarRelocated(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Bar0, IN ULONG Bar1);
+BOOLEAN NvmeFencePci(IN PHW_DEVICE_EXTENSION DevExt);
 UCHAR ReadPciConfigByte(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Offset);
 USHORT ReadPciConfigWord(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Offset);
 ULONG ReadPciConfigDword(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Offset);
@@ -573,6 +666,13 @@ VOID WritePciConfigWord(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Offset, IN USHO
 VOID WritePciConfigDword(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Offset, IN ULONG Value);
 ULONG GetPciConfig(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Bus, IN ULONG Slot, OUT PVOID Buffer, IN ULONG Length);
 VOID PciProbeAccess(IN PHW_DEVICE_EXTENSION DevExt);
+#ifdef NVMENT_W9X
+BOOLEAN NvmeProbeRecoveryPci(IN PHW_DEVICE_EXTENSION DevExt);
+#define NVME_RECOVERY_PCI(DevExt) (!(DevExt)->RemapNoConfig && \
+                                  ((DevExt)->VmdChildCfg != NULL || (DevExt)->HpPciViaPorts))
+#else
+#define NVME_RECOVERY_PCI(DevExt) (!(DevExt)->RemapNoConfig)
+#endif
 BOOLEAN ArgPresent(IN PCHAR Args, IN PCHAR Key);
 ULONG ArgDecimal(IN PCHAR Args, IN PCHAR Key, IN ULONG Default);
 VOID ParseNamespacesOff(IN PHW_DEVICE_EXTENSION DevExt, IN PCHAR Args);
@@ -588,13 +688,23 @@ VOID NvmeWriteReg64(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Offset, IN ULONGLON
 BOOLEAN NvmeWaitForReady(IN PHW_DEVICE_EXTENSION DevExt, IN BOOLEAN WaitForReady);
 BOOLEAN NvmeAdminSync(IN PHW_DEVICE_EXTENSION DevExt, IN PNVME_COMMAND Cmd, IN ULONG TimeoutMs);
 BOOLEAN NvmeStartController(IN PHW_DEVICE_EXTENSION DevExt);
+BOOLEAN NvmeRestorePciDecode(IN PHW_DEVICE_EXTENSION DevExt);
 BOOLEAN NvmeReinitialize(IN PHW_DEVICE_EXTENSION DevExt);
+VOID NvmeDiscardSetup(IN PHW_DEVICE_EXTENSION DevExt);
+VOID NvmeMarkSuperseded(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb);
+VOID NvmeCompleteSrb(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb);
+VOID NvmeNextRequest(IN PHW_DEVICE_EXTENSION DevExt);
 BOOLEAN NvmeCheckState(IN PHW_DEVICE_EXTENSION DevExt);
 BOOLEAN NvmeSetPowerState(IN PHW_DEVICE_EXTENSION DevExt, IN UCHAR PowerState);
 BOOLEAN NvmeSetVolatileWriteCache(IN PHW_DEVICE_EXTENSION DevExt, IN BOOLEAN Enable);
 VOID NvmeArmWatchdog(IN PHW_DEVICE_EXTENSION DevExt);
 VOID NvmeEnterPollMode(IN PHW_DEVICE_EXTENSION DevExt);
-VOID NvmePollSrb(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb);
+VOID NvmeBeginRecovery(IN PHW_DEVICE_EXTENSION DevExt);
+VOID NvmeControllerGone(IN PHW_DEVICE_EXTENSION DevExt);
+BOOLEAN NvmeRetryHeld(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb);
+VOID NvmeTrackWrite(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb);
+VOID NvmeFailIssuedRequests(IN PHW_DEVICE_EXTENSION DevExt, IN UCHAR Status);
+VOID NvmeFailHeldRequests(IN PHW_DEVICE_EXTENSION DevExt, IN UCHAR Status);
 USHORT NvmeBuildAdminCommandId(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb, IN ULONG Kind);
 VOID NvmeSetSenseFromStatus(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb, IN USHORT Status);
 VOID ScsiSetSense(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb, IN UCHAR SenseKey, IN UCHAR Asc, IN UCHAR Ascq);
@@ -602,7 +712,7 @@ BOOLEAN ScsiGetLbaCount(IN PSCSI_REQUEST_BLOCK Srb, OUT PULONGLONG Lba, OUT PULO
 BOOLEAN NvmeSubmitIoCommand(IN PHW_DEVICE_EXTENSION DevExt, IN PNVME_COMMAND Cmd);
 BOOLEAN NvmeSubmitAdminCommand(IN PHW_DEVICE_EXTENSION DevExt, IN PNVME_COMMAND Cmd);
 BOOLEAN NvmeProcessAdminCompletion(IN PHW_DEVICE_EXTENSION DevExt);
-VOID NvmeShutdownController(IN PHW_DEVICE_EXTENSION DevExt);
+BOOLEAN NvmeShutdownController(IN PHW_DEVICE_EXTENSION DevExt);
 VOID NvmePowerDown(IN PHW_DEVICE_EXTENSION DevExt);
 VOID NvmeSetupHmb(IN PHW_DEVICE_EXTENSION DevExt);
 BOOLEAN NvmeEnableHmb(IN PHW_DEVICE_EXTENSION DevExt);
@@ -615,14 +725,11 @@ VOID NvmeEnableInterrupts(IN PHW_DEVICE_EXTENSION DevExt);
 VOID NvmeProcessGetLogPageCompletion(IN PHW_DEVICE_EXTENSION DevExt, IN USHORT status, USHORT commandId);
 BOOLEAN NvmeProcessIoCompletion(IN PHW_DEVICE_EXTENSION DevExt);
 VOID NvmeRingDoorbell(IN PHW_DEVICE_EXTENSION DevExt, IN USHORT QueueId, IN BOOLEAN IsSubmission, IN USHORT Value);
-BOOLEAN NvmeCreateIoQueues(IN PHW_DEVICE_EXTENSION DevExt);
 VOID NvmeResetIoQueues(IN PHW_DEVICE_EXTENSION DevExt, IN BOOLEAN Clear);
 int NvmeBuildReadWriteCommand(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb, IN PNVME_COMMAND Cmd, IN USHORT CommandId);
 USHORT NvmeBuildCommandId(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb);
 USHORT NvmeBuildFlushCommandId(IN PSCSI_REQUEST_BLOCK Srb);
 PSCSI_REQUEST_BLOCK NvmeGetSrbFromCommandId(IN PHW_DEVICE_EXTENSION DevExt, IN USHORT CommandId);
-BOOLEAN NvmeIdentifyController(IN PHW_DEVICE_EXTENSION DevExt);
-BOOLEAN NvmeIdentifyNamespace(IN PHW_DEVICE_EXTENSION DevExt);
 BOOLEAN NvmeIdentifyEx(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG NamespaceId, IN ULONG CNS, IN USHORT CommandId, IN PSCSI_REQUEST_BLOCK Srb);
 BOOLEAN NvmeGetLogPageEx(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb, IN UCHAR LogPageId, IN ULONG NamespaceId, IN USHORT CommandId, IN ULONG NumDwords);
 VOID NvmeToAtaIdentify(IN PHW_DEVICE_EXTENSION DevExt, OUT PATA_IDENTIFY_DEVICE_STRUCT AtaIdentify);
@@ -678,10 +785,10 @@ VOID NvmeProcessUserExtensionCompletion(IN PHW_DEVICE_EXTENSION DevExt, IN USHOR
 UCHAR AllocatePrpListPage(IN PHW_DEVICE_EXTENSION DevExt);
 BOOLEAN NvmeHotPlugNamespaces(IN PHW_DEVICE_EXTENSION DevExt);
 VOID NvmeFreeSrbPages(IN PHW_DEVICE_EXTENSION DevExt, IN PNVME_SRB_EXTENSION SrbExt);
-VOID NvmeStartAer(IN PHW_DEVICE_EXTENSION DevExt);
 BOOLEAN NvmeUserAdmin(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb, IN PNVME_PASS_THROUGH Pt);
 VOID NvmeSubmitAer(IN PHW_DEVICE_EXTENSION DevExt);
 VOID NvmeAerReadLog(IN PHW_DEVICE_EXTENSION DevExt);
+VOID NvmeAerLogDone(IN PHW_DEVICE_EXTENSION DevExt, IN USHORT Status);
 VOID NvmeArmHotPlug(IN PHW_DEVICE_EXTENSION DevExt);
 VOID FreePrpListPage(IN PHW_DEVICE_EXTENSION DevExt, IN UCHAR PageIndex);
 PVOID GetPrpListPageVirtual(IN PHW_DEVICE_EXTENSION DevExt, IN UCHAR PageIndex);
