@@ -1,15 +1,15 @@
 /*
- * portpage.c - Device Manager property page for AHCINT, IDENT, NVMENT and
+ * portpage.c - Device Manager property page for AHCINT, IDENT, the RDC NVMe driver for Windows and
  * MMCSDNT (Windows 2000 / XP / Server 2003, x86 and x64)
  *
  * The page lists the ports (AHCINT), channels and devices (IDENT),
- * namespaces (NVMENT) or slots (MMCSDNT) of one controller with a check
+ * NVMe namespaces or slots (MMCSDNT) of one controller with a check
  * box each. A cleared box becomes an OFF= item for that controller in the
  * DriverParameters value of the driver's service; the driver reads it
  * when the controller starts. IDENT also lists each device's transfer
  * mode: "PIO only" becomes a PIO= item. Built once per driver:
  *   PP_AHCI -> ahcipp.dll, PP_IDE -> identpp.dll,
- *   PP_NVME -> nvmentpp.dll, PP_MMC -> mmcsdpp.dll
+ *   PP_NVME -> nvmewpp.dll, PP_MMC -> mmcsdpp.dll
  * INF: HKR,,EnumPropPages32,,"<dll>,PortPageProvider"
  *
  * Also exported for scripted tests: PortPageTest (rundll32 entry,
@@ -49,7 +49,8 @@
 #define PP_TITLE        "Channels"
 #define PP_COLUMN       "Channel / device"
 #elif defined(PP_NVME)
-#define PP_SERVICE      "NVMENT"
+#define PP_SERVICE      "nvmewin"
+#define PP_PRODUCT      "RDC NVMe driver for Windows"
 #define PP_SIGNATURE    "NvmeMini"
 #define PP_TITLE        "Namespaces"
 #define PP_COLUMN       "Namespace"
@@ -72,7 +73,7 @@
 #define PP_LOC_SIG      PP_SIGNATURE
 #define PP_LOC_CODE     2
 #elif defined(PP_NVME)
-#define PP_MPD          "NVMENT9X.MPD"
+#define PP_MPD          "NVMEW9X.MPD"
 #define PP_LOC_SIG      "NVMENT  "
 #define PP_LOC_CODE     0x1003
 #else
@@ -907,6 +908,10 @@ static void PpCollect(PP_PAGE *pg)
 /* Registry                                                            */
 /* ------------------------------------------------------------------ */
 
+#ifndef PP_PRODUCT
+#define PP_PRODUCT PP_SERVICE
+#endif
+
 #define PP_KEY "SYSTEM\\CurrentControlSet\\Services\\" PP_SERVICE "\\Parameters\\Device"
 
 /* Where the parameter string is: DriverParameters of the service (NT
@@ -1098,7 +1103,7 @@ static const char PpNote[] =
     "no commands) and its disk or drive disappears. DMA / PIO switches a device to PIO "
     "only (PIO=)."
 #elif defined(PP_NVME)
-    "Clear a namespace to leave it out: NVMENT then presents no disk for it; the other "
+    "Clear a namespace to leave it out: the driver then presents no disk for it; the other "
     "namespaces move up."
 #else
     "Clear a slot to turn it off: MMCSDNT then sets up no card in it and disables its "
@@ -1149,7 +1154,7 @@ static INT_PTR CALLBACK PpDialog(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
 #else
 #define PP_PARAMS_Y 174
 #endif
-        PpControl(dlg, "STATIC", "Driver parameters (" PP_SERVICE ", all controllers):", 0, 0,
+        PpControl(dlg, "STATIC", "Driver parameters (" PP_PRODUCT ", all controllers):", 0, 0,
                   7, PP_PARAMS_Y, 238, 9, IDC_PLABEL);
         pg->Edit = PpControl(dlg, "EDIT", pg->Params, ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE,
                              7, PP_PARAMS_Y + 11, 238, 13, IDC_PARAMS);
@@ -1209,7 +1214,7 @@ static INT_PTR CALLBACK PpDialog(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
                 if (r != ERROR_SUCCESS) {
                     char m[160];
                     wsprintfA(m, "The driver parameters could not be written (error %ld).", r);
-                    MessageBoxA(dlg, m, PP_SERVICE, MB_OK | MB_ICONERROR);
+                    MessageBoxA(dlg, m, PP_PRODUCT, MB_OK | MB_ICONERROR);
                     SetWindowLongPtrA(dlg, DWLP_MSGRESULT, PSNRET_INVALID_NOCHANGEPAGE);
                     return TRUE;
                 }
@@ -1486,11 +1491,11 @@ static BOOL PpExeSave(HWND dlg)
     r = PpWriteParams(text);
     if (r != ERROR_SUCCESS) {
         wsprintfA(m, "The driver parameters could not be written (error %ld).", r);
-        MessageBoxA(dlg, m, PP_SERVICE, MB_OK | MB_ICONSTOP);
+        MessageBoxA(dlg, m, PP_PRODUCT, MB_OK | MB_ICONSTOP);
         return FALSE;
     }
     PpDirty = FALSE;
-    MessageBoxA(dlg, "Stored. The change takes effect when Windows is restarted.", PP_SERVICE, MB_OK | MB_ICONINFORMATION);
+    MessageBoxA(dlg, "Stored. The change takes effect when Windows is restarted.", PP_PRODUCT, MB_OK | MB_ICONINFORMATION);
     return TRUE;
 }
 
@@ -1498,7 +1503,7 @@ static BOOL PpExeKeep(HWND dlg)
 {
     int r;
     if (!PpDirty) return TRUE;
-    r = MessageBoxA(dlg, "Store the changed driver parameters?", PP_SERVICE, MB_YESNOCANCEL | MB_ICONQUESTION);
+    r = MessageBoxA(dlg, "Store the changed driver parameters?", PP_PRODUCT, MB_YESNOCANCEL | MB_ICONQUESTION);
     if (r == IDCANCEL) return FALSE;
     if (r == IDYES) return PpExeSave(dlg);
     return TRUE;
@@ -1526,7 +1531,7 @@ static BOOL CALLBACK PpExeDialog(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
         PpControl(dlg, "BUTTON", "&DMA / PIO", BS_PUSHBUTTON | WS_TABSTOP, 0, 82, 172, 70, 14, IDC_PIO);
 #endif
         wsprintfA(label, "Driver parameters (%s):", Pp9x ? "AdapterSettings of this controller"
-                                                         : PP_SERVICE ", all controllers");
+                                                         : PP_PRODUCT ", all controllers");
         PpControl(dlg, "STATIC", label, 0, 0, 7, 192, 270, 9, IDC_PLABEL);
         PpPg.Edit = PpControl(dlg, "EDIT", "", ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP, 0, 7, 203, 270, 13, IDC_PARAMS);
         SendMessageA(PpPg.Edit, EM_LIMITTEXT, PP_PARAM_LEN - 1, 0);
@@ -1537,7 +1542,7 @@ static BOOL CALLBACK PpExeDialog(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
             SendMessageA(combo, CB_SETCURSEL, 0, 0);
             PpExeSelect(dlg, 0);
         } else {
-            SendMessageA(PpPg.List, LB_ADDSTRING, 0, (LPARAM)"No " PP_SERVICE " controller was found.");
+            SendMessageA(PpPg.List, LB_ADDSTRING, 0, (LPARAM)"No " PP_PRODUCT " controller was found.");
             EnableWindow(PpPg.Edit, FALSE);
         }
         return TRUE;

@@ -3,9 +3,10 @@
 -subsystem:native,4.00
 -debug:partial
 -base:0x10000
+/FIXED:NO
 -entry:DriverEntry
--out:nvment9x.mpd
--map:nvment9x.map
+-out:NVMEW9X.MPD
+-map:nvmew9x.map
 -export:DriverEntry
 nvmemain.obj nvmecmd.obj nvmesatl.obj nvmeutil.obj nvmecpl.obj nvmevmd.obj C:\DDK\BLOCK\LIB\scsiport.lib libc.lib
-nvment9x.res
+nvmew9x.res

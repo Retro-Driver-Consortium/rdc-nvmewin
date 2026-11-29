@@ -1,5 +1,5 @@
 @echo off
-REM nvment9x build (COMMAND.COM: single-line "if" only)
+REM Windows 9x miniport build (COMMAND.COM: single-line "if" only)
 REM Adjust the paths below. Debug build: "set DEBUG=1" first.
 
 set MASM_ROOT=C:\MASM611
@@ -7,7 +7,7 @@ set C16_ROOT=C:\MSVC20
 set C32_ROOT=C:\MSVC20
 set SDKROOT=C:\MSTOOLS
 set DDKROOT=C:\DDK
-set NVMENT_ROOT=C:\NVMENT
+set NVMENT_ROOT=C:\NVMEWIN
 
 set MASTER_MAKE=1
 

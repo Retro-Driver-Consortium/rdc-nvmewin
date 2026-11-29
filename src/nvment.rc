@@ -1,21 +1,19 @@
 //
-// nvment.rc - version resource of nvment.sys / nvment9x.mpd
+// nvment.rc - version resource of nvmewin.sys / NVMEW9X.MPD
 //
 // NVMENT is based on nvme2k by Dominik Behr (DominBear)
 //
 
 #include <winver.h>
-
-#define NVMENT_VER_NUM              3,3,0,0
-#define NVMENT_VER_STR              "3.3"
+#include "nvmever.h"
 
 #ifdef NVMENT_W9X
-#define NVMENT_FILE_STR             "nvment9x.mpd"
-#define NVMENT_DESCRIPTION_STR      "nvment9x NVMe Storage Controller Miniport Driver"
+#define NVMENT_FILE_STR             "NVMEW9X.MPD"
+#define NVMENT_DESCRIPTION_STR      "RDC NVMe driver for Windows"
 #define NVMENT_FILEOS               VOS_DOS_WINDOWS32
 #else
-#define NVMENT_FILE_STR             "nvment.sys"
-#define NVMENT_DESCRIPTION_STR      "nvment NVMe Storage Controller Miniport Driver"
+#define NVMENT_FILE_STR             "nvmewin.sys"
+#define NVMENT_DESCRIPTION_STR      "RDC NVMe driver for Windows"
 #define NVMENT_FILEOS               VOS_NT_WINDOWS32
 #endif
 
@@ -36,12 +34,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "ages2001"
             VALUE "FileDescription",  NVMENT_DESCRIPTION_STR
-            VALUE "FileVersion",      NVMENT_VER_STR
+            VALUE "FileVersion",      NVMENT_VER_FILE_STR
             VALUE "InternalName",     NVMENT_FILE_STR
             VALUE "LegalCopyright",   "Copyright (C) 2025-2026 Dominik Behr (nvme2k), 2026 ages2001 (NVMENT)"
             VALUE "OriginalFilename", NVMENT_FILE_STR
-            VALUE "ProductName",      "NVMENT"
-            VALUE "ProductVersion",   NVMENT_VER_STR
+            VALUE "ProductName",      "RDC NVMe driver for Windows"
+            VALUE "ProductVersion",   NVMENT_VER_FILE_STR
             VALUE "Comments",         "Based on nvme2k (https://github.com/techomancer/nvme2k)"
         END
     END

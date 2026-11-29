@@ -1,4 +1,4 @@
-LIBRARY nvment.sys
+LIBRARY nvmewin.sys
 
 EXPORTS
     DriverEntry

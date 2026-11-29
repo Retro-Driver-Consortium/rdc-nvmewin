@@ -7,7 +7,7 @@ BUILD_TYPE=block
 # Shared sources live one level up (src\); NVMENT_W9X selects the 9x target
 INCLUDE =.;..;$(INCLUDE)
 
-DEVICE          = nvment9x
+DEVICE          = nvmew9x
 OBJS            = nvmemain.obj nvmecmd.obj nvmesatl.obj nvmeutil.obj nvmecpl.obj nvmevmd.obj
 
 ######### Definitions for the debug level #########
@@ -49,7 +49,7 @@ $(DEVICE).sym: $(DEVICE).map
 
 $(DEVICE).map: $(DEVICE).mpd
 
-$(DEVICE).mpd : $(OBJS) $(DEVICE).res $(LIBS) $(STUB)
+$(DEVICE).mpd : $(OBJS) $(DEVICE).res $(DEVICE).lnk $(LIBS) $(STUB)
 	$(LINK) @$(DEVICE).lnk
 
 # Shared sources (after the default target above)
@@ -85,5 +85,9 @@ clean:
 	-@del *.pdb
 	-@del *.sym
 
-$(DEVICE).res: ..\nvment.rc
+$(DEVICE).res: ..\nvment.rc ..\nvmever.h
 	rc -r -DNVMENT_W9X -D_WIN32_WINNT=0x400 -fo$(DEVICE).res ..\nvment.rc
+
+# Run on the Windows packaging host before staging the miniport.
+check-mpd: $(DEVICE).mpd
+	powershell -NoProfile -ExecutionPolicy Bypass -File .\check-mpd.ps1 .\$(DEVICE).mpd

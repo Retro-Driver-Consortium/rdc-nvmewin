@@ -1,5 +1,5 @@
 /*
- * NVMENT - NVMe controllers behind an Intel Volume Management Device (VMD)
+ * RDC NVMe driver for Windows - NVMe controllers behind an Intel Volume Management Device (VMD)
  *
  * With VMD on (Intel RST "VMD controller", 11th generation Core and later,
  * Xeon Scalable), the root ports of the NVMe slots and the controllers
@@ -59,7 +59,7 @@ NvmeVmdMap(IN PVOID Context, IN ULONGLONG Phys, IN ULONG Length)
 #ifdef NVMENT_DBG
     {
         PVOID va = ScsiPortGetDeviceBase((PVOID)DevExt, DevExt->VmdMapType, DevExt->VmdMapBus, pa, Length, FALSE);
-        ScsiDebugPrint(0, "NVMENT: VMD map %08X+%X type %u bus %u -> %p\n", (ULONG)Phys, Length,
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: VMD map %08X+%X type %u bus %u -> %p\n", (ULONG)Phys, Length,
                        DevExt->VmdMapType, DevExt->VmdMapBus, va);
         return va;
     }
@@ -140,20 +140,20 @@ NvmeVmdAttach(IN PHW_DEVICE_EXTENSION DevExt, IN OUT PPORT_CONFIGURATION_INFORMA
     d->Match = NvmeVmdMatch;
     if (!VmdOpen(d, *(PUSHORT)&VmdConfig[PCI_VENDOR_ID_OFFSET], *(PUSHORT)&VmdConfig[PCI_DEVICE_ID_OFFSET])) {
 #ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: VMD %04X: BARs not assigned or not mapped\n",
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: VMD %04X: BARs not assigned or not mapped\n",
                        *(PUSHORT)&VmdConfig[PCI_DEVICE_ID_OFFSET]);
 #endif
         return FALSE;
     }
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: VMD %04X at bus %u slot %u: CFGBAR %08X%08X (%u buses from %u), MEMBAR1 %08X%08X+%08X\n",
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: VMD %04X at bus %u slot %u: CFGBAR %08X%08X (%u buses from %u), MEMBAR1 %08X%08X+%08X\n",
                    *(PUSHORT)&VmdConfig[PCI_DEVICE_ID_OFFSET], Bus, Slot,
                    (ULONG)(d->CfgPhys >> 32), (ULONG)d->CfgPhys, d->BusCount, d->BusStart,
                    (ULONG)(d->Mem1Phys >> 32), (ULONG)d->Mem1Phys, (ULONG)d->Mem1Length);
 #endif
     if (!VmdFindFunction(d, Child, &childBus, &childDevFn, &count, &assigned)) {
 #ifdef NVMENT_DBG
-        ScsiDebugPrint(0, "NVMENT: VMD: no NVMe #%u in the domain (%u found)\n", Child, count);
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: VMD: no NVMe #%u in the domain (%u found)\n", Child, count);
 #endif
         return FALSE;
     }
@@ -184,7 +184,7 @@ NvmeVmdAttach(IN PHW_DEVICE_EXTENSION DevExt, IN OUT PPORT_CONFIGURATION_INFORMA
     DevExt->DeviceId = (USHORT)(VmdCfgRead(cfg, 0) >> 16);
     DevExt->RevisionId = (UCHAR)VmdCfgRead(cfg, 8);
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: VMD %s: NVMe #%u of %u at %02X:%02X.%u, %04X:%04X, BAR0 %08X%08X+%X\n",
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: VMD %s: NVMe #%u of %u at %02X:%02X.%u, %04X:%04X, BAR0 %08X%08X+%X\n",
                    assigned ? "domain assigned" : "set-up kept", Child, count, childBus, childDevFn >> 3,
                    childDevFn & 7, DevExt->VendorId, DevExt->DeviceId, (ULONG)(bar0 >> 32), (ULONG)bar0, length);
 #endif
@@ -281,7 +281,7 @@ NvmeRemapAttach(IN PHW_DEVICE_EXTENSION DevExt, IN OUT PPORT_CONFIGURATION_INFOR
     DevExt->VendorId = *(PUSHORT)&PciConfig[PCI_VENDOR_ID_OFFSET];
     DevExt->DeviceId = *(PUSHORT)&PciConfig[PCI_DEVICE_ID_OFFSET];
 #ifdef NVMENT_DBG
-    ScsiDebugPrint(0, "NVMENT: RST remapped NVMe #%u (device %u) in the AHCI BAR %08X at bus %u slot %u\n",
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: RST remapped NVMe #%u (device %u) in the AHCI BAR %08X at bus %u slot %u\n",
                    Child, i, abar, Bus, Slot);
 #endif
     return TRUE;

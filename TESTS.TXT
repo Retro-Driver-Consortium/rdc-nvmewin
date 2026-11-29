@@ -1,6 +1,264 @@
-NVMENT 3.0 - test results (QEMU 8.2, NVMe 1.4 controller "nvme")
+RDC NVMe driver for Windows - test results
 
-NVMENT 3.3 (2026-11-09)
+RDC NVMe driver for Windows 3.4 (recorded 2026-11-27 to 2026-11-29)
+===================================================================
+
+Changes between the 3.4 builds
+
+Both builds report driver version 3.4.0.0. The 9x MPD and all three SYS
+builds were rebuilt for the shared recovery changes.
+
+- d0fa4d1 added debug logging for refused Windows 9x PCI recovery writes
+  and tightened PCI and NVMe drive identity checks before resuming I/O.
+- 31ce9d7 made DMA fencing use saved PCI configuration identity, so it
+  can clear bus mastering even with a relocated BAR or memory decode off.
+  It also tightened handling of incomplete namespace identity.
+- 0bcfe81 kept the saved PCIe Device Serial Number (DSN) check when a usable
+  DSN was captured at discovery. Without one, recovery uses the saved base
+  configuration IDs, or the recorded vendor and device IDs if discovery
+  could not reread the base IDs.
+- 64a5d6e refreshed the test signature on both amd64 release copies.
+
+Release driver | Previous 3.4 SHA-256 (013b297) | Current 3.4 SHA-256 (64a5d6e)
+9X/NVMEW9X.MPD | d08a1e4b5f38a019385dc44e3c0750bcdcdbdb970e7fa30632a4d0109517a907 | 34d902efe5191add355b7851b5d2098d07ec9326259ce00c28e1991fe6828683
+NT/nvmewin.sys (including floppy) | 40a39805c8b40a697c2fd76ed319b6f7c31eca456b7d010c8b9d90950cdc0961 | 2c780f18349eb20c8aa87a773ba8f5ebe71f4600a644478eec09d517d697deac
+2KXP/i386/nvmewin.sys (including root and floppy copies) | e7f6c6958403bb89f9f34bb728e3b553dddb4621ff92251e0b5c4942d0d64c0e | 003259e82e8712c2ed142c7dbe262ca72ef5665bae0f0ed1567ba7d15804c698
+2KXP/amd64/nvmewin.sys (including floppy, test-signed) | 77d8315730824739324b1307337e846d8aeb67de53cc5da0d0405b5e4ede799b | b26c878b48fe80a3d42fe011ba17d1d8198ee5c1849b618f67946ed83f9060b3
+
+The current amd64 release driver was test-signed from the unsigned SYS
+with SHA-256 ee32c1f4630c05357375fd1a5bb1c572ad8d22af67c6287ec8845a997bff01a1.
+The XP x64 rerun uses the signed SYS. The Windows 9x VSD stayed byte-identical.
+
+Guest reruns on 3.4 at 64a5d6e
+
+The 15 selected legs ran on the home remote. The result column gives the
+logged verdicts. The Windows NT 4.0 install leg is informational.
+
+OS | Leg | Run ID | Date | Machine | Result | Driver SHA-256 | SHA-256 evidence | Build
+Windows 98 SE | a | nvme34t-a-98se-mpd-fix2 | 2026-11-29 | home remote | PASS: | 34d902efe5191add355b7851b5d2098d07ec9326259ce00c28e1991fe6828683 | Guest-read installed file | 3.4 (64a5d6e)
+Windows XP SP3 x86 | a | nvme34t-a-xp-fix2 | 2026-11-29 | home remote | PASS: | 003259e82e8712c2ed142c7dbe262ca72ef5665bae0f0ed1567ba7d15804c698 | Guest-read installed file | 3.4 (64a5d6e)
+Windows XP SP2 x64 | a | nvme34t-a-xp64-fix2 | 2026-11-29 | home remote | PASS: | b26c878b48fe80a3d42fe011ba17d1d8198ee5c1849b618f67946ed83f9060b3 | Guest-read installed file | 3.4 (64a5d6e)
+Windows NT 4.0 | a | nvme34t-a-nt4-fix2 | 2026-11-29 | home remote | PASS: | 2c780f18349eb20c8aa87a773ba8f5ebe71f4600a644478eec09d517d697deac | Guest-read installed file | 3.4 (64a5d6e)
+Windows 98 SE | G1 VSD | nvme34t-g1-mpd-fix2 | 2026-11-29 | home remote | 20:20:32 verdict PASS | 34d902efe5191add355b7851b5d2098d07ec9326259ce00c28e1991fe6828683 | Installed file | 3.4 (64a5d6e)
+Windows 98 SE | G2 drop recovery | nvme34t-g2-mpd-fix2 | 2026-11-29 | home remote | 20:27:36 c: fixed MPD recovery verdict PASS | 34d902efe5191add355b7851b5d2098d07ec9326259ce00c28e1991fe6828683 | Installed file (offline guest disk) | 3.4 (64a5d6e)
+Windows Me | G3 drop recovery | nvme34t-g3-fix2 | 2026-11-29 | home remote | 20:26:28 c: fixed MPD recovery verdict PASS | 34d902efe5191add355b7851b5d2098d07ec9326259ce00c28e1991fe6828683 | Installed file (offline guest disk) | 3.4 (64a5d6e)
+Windows XP SP3 x86 | G4 TB3 removal | nvme34t-g4-fix2 | 2026-11-29 | home remote | 20:37:52 3.4 verdict PASS | 003259e82e8712c2ed142c7dbe262ca72ef5665bae0f0ed1567ba7d15804c698 | Verified staged medium | 3.4 (64a5d6e)
+Windows 7 SP1 x86 | G5 TB3 removal | nvme34t-g5-fix2 | 2026-11-29 | home remote | 20:43:41 3.4 verdict PASS | 003259e82e8712c2ed142c7dbe262ca72ef5665bae0f0ed1567ba7d15804c698 | Verified staged medium | 3.4 (64a5d6e)
+Windows XP SP3 x86 | L1 TB3 | nvment-tb-L1-fix2 | 2026-11-29 | home remote | 20:31:35 3.4 verdict PASS | 003259e82e8712c2ed142c7dbe262ca72ef5665bae0f0ed1567ba7d15804c698 | Verified staged medium | 3.4 (64a5d6e)
+Windows 7 SP1 x86 | L2 TB3 | nvment-tb-L2-fix2 | 2026-11-29 | home remote | 20:39:06 3.4 verdict PASS | 003259e82e8712c2ed142c7dbe262ca72ef5665bae0f0ed1567ba7d15804c698 | Verified staged medium | 3.4 (64a5d6e)
+Windows 2000 SP4 x86 | L5 TB3 | nvment-tb-L5-fix2 | 2026-11-29 | home remote | 20:39:50 3.4 verdict PASS | 003259e82e8712c2ed142c7dbe262ca72ef5665bae0f0ed1567ba7d15804c698 | Verified staged medium | 3.4 (64a5d6e)
+Windows Vista SP2 x86 | L7 TB3 | nvment-tb-L7-fix2 | 2026-11-29 | home remote | 20:41:10 3.4 verdict PASS | 003259e82e8712c2ed142c7dbe262ca72ef5665bae0f0ed1567ba7d15804c698 | Verified staged medium | 3.4 (64a5d6e)
+Windows 2000 SP4 x86 | Hot plug, both modes | nvme34t-cxh-w2k-fix2 | 2026-11-29 | home remote | mode=default passed / mode=write-through passed | 003259e82e8712c2ed142c7dbe262ca72ef5665bae0f0ed1567ba7d15804c698 | Verified staged medium | 3.4 (64a5d6e)
+Windows XP SP3 x86 SMP | Hot plug, both modes | nvme34t-cxh-xp-fix2 | 2026-11-29 | home remote | mode=default passed / mode=write-through passed | 003259e82e8712c2ed142c7dbe262ca72ef5665bae0f0ed1567ba7d15804c698 | Verified staged medium | 3.4 (64a5d6e)
+
+G1 verified VSD registration and claim, whole requests through 2 MiB,
+and matching data from the offline disk.
+
+G2 and G3 logged incomplete tunnel identity during the drop. I/O ended
+with a bounded error, and same-drive readback matched after return. The
+rig identified the replacement, the guest rejected its I/O, and the
+replacement disk comparison reported "Images are identical."
+
+Both cxh runs retired the expired write after BAR relocation. In default
+mode PCI configuration was absent at expiry and the write was rejected.
+In write-through mode PCI identity was accessible at expiry and the
+relocated-BAR fence cleared bus mastering on the proven owner. In both
+modes the original endpoint later accepted new I/O, replacement writes
+were rejected, all 64 original blocks matched on host readback, and the
+replacement SHA-256 matched.
+
+Previous-build guest results (3.4 at 013b297)
+
+These guest results are historical evidence for the previous 3.4 build at
+013b297. The NT and 2000/XP/Server 2003 test payloads were byte-identical to
+pkg4. The NT and amd64 files used by the pkg3 settings runs also matched that
+test payload. No Alpha binary shipped.
+
+The previous x64 guest runs used the unsigned nvmewin.sys identified in each
+row. The previous signed release SYS differs from it only by the embedded
+signature, the PE security-directory entry and the PE checksum.
+
+The SHA-256 evidence column identifies where each driver digest comes from.
+Leg (a), G1, G2 and G3 used guest-read digests of installed files. In leg (b),
+SYS_BYTES_MATCH confirms that the installed SYS matched the verified test
+medium byte for byte. Leg (c), G4, G5, the L1/L2/L5/L7 Thunderbolt runs and
+the cxh hot-plug runs record verified staged-medium hashes. The three
+leg (c) pkg3 logs identify the package, whose NT and amd64 SYS hashes
+were verified separately. The cxh runs also checked installed version 3.4.0.0.
+
+The 9x leg (c) runs recorded the VxD hash from the staged medium.
+The two 9x leg (a) runs and G1, G2 and G3 verified the installed
+NVMEWVSD.VXD against the release SHA-256 below.
+  2b47e65368d8b240a1efb21637da99860c313a80c6360927f72307c93fdcabe4
+All runs below used emulated devices. NT 3.51 and NT 4.0 results are
+informational.
+
+Leg (a) checked the RDC controller name, driver binding, version and
+pattern readback through restart and cold boot. On 9x, restart used a
+Windows restart followed by repower, and version came from the INF or
+registry. The NT 3.51 leg used the image with atapi disabled.
+
+OS | Leg | Run ID | Date | Machine | Result | Driver SHA-256 | SHA-256 evidence | Build
+Windows 98 SE | a | nvme34t-a-98se-fix1 | 2026-11-29 | home remote | PASS | d08a1e4b5f38a019385dc44e3c0750bcdcdbdb970e7fa30632a4d0109517a907 | Guest-read installed file | Previous 3.4 (013b297)
+Windows Me | a | nvme34t-a-me-fix1 | 2026-11-29 | home remote | PASS | d08a1e4b5f38a019385dc44e3c0750bcdcdbdb970e7fa30632a4d0109517a907 | Guest-read installed file | Previous 3.4 (013b297)
+Windows 2000 SP4 x86 | a | nvme34t-a-w2k-ship | 2026-11-29 | this PC | PASS | e7f6c6958403bb89f9f34bb728e3b553dddb4621ff92251e0b5c4942d0d64c0e | Guest-read installed file | Previous 3.4 (013b297)
+Windows XP SP3 x86 | a | nvme34t-a-xp-ship | 2026-11-29 | box3 | PASS | e7f6c6958403bb89f9f34bb728e3b553dddb4621ff92251e0b5c4942d0d64c0e | Guest-read installed file | Previous 3.4 (013b297)
+Windows XP SP2 x64 | a | nvme34t-a-xp64-ship | 2026-11-29 | home remote | PASS | 5f442f6efbc4cc4a30c3b39fd5fb91eb7c1dac213c0a6ff7bfee5e188bc34976 | Guest-read installed file | Previous 3.4 (013b297)
+Windows Server 2003 Standard x86 | a | nvme34t-a-w2k3-ship | 2026-11-29 | box3 | PASS | e7f6c6958403bb89f9f34bb728e3b553dddb4621ff92251e0b5c4942d0d64c0e | Guest-read installed file | Previous 3.4 (013b297)
+Windows NT 3.51 | a | nvme34t-a-nt351-ship | 2026-11-29 | box3 | PASS | 40a39805c8b40a697c2fd76ed319b6f7c31eca456b7d010c8b9d90950cdc0961 | Guest-read installed file | Previous 3.4 (013b297)
+Windows NT 4.0 | a | nvme34t-a-nt4-ship | 2026-11-29 | home remote | PASS | 40a39805c8b40a697c2fd76ed319b6f7c31eca456b7d010c8b9d90950cdc0961 | Guest-read installed file | Previous 3.4 (013b297)
+
+Leg (b) checked F6 text-mode Setup, copy, first NVMe boot, GUI Setup and
+the final NVMe cold boot with boot-start binding, controller name, SYS
+version and 64 KiB I/O. The separate rdisk legs also checked the expected
+NTLDR disk configuration error after changing the ARC path to rdisk(1).
+
+OS | Leg | Run ID | Date | Machine | Result | Driver SHA-256 | SHA-256 evidence | Build
+Windows XP SP3 x86 | F6 | nvme34t-b-xp86-ship2 | 2026-11-29 | home remote | PASS | e7f6c6958403bb89f9f34bb728e3b553dddb4621ff92251e0b5c4942d0d64c0e | Installed byte match (SYS_BYTES_MATCH) | Previous 3.4 (013b297)
+Windows XP SP3 x86 | F6 rdisk | nvme34t-b-xp86-rdisk-ship2 | 2026-11-29 | home remote | PASS | e7f6c6958403bb89f9f34bb728e3b553dddb4621ff92251e0b5c4942d0d64c0e | Installed byte match (SYS_BYTES_MATCH) | Previous 3.4 (013b297)
+Windows XP SP2 x64 | F6 | nvme34t-b-xp64-ship2 | 2026-11-29 | home remote | PASS | 5f442f6efbc4cc4a30c3b39fd5fb91eb7c1dac213c0a6ff7bfee5e188bc34976 | Installed byte match (SYS_BYTES_MATCH) | Previous 3.4 (013b297)
+Windows XP SP2 x64 | F6 rdisk | nvme34t-b-xp64-rdisk-ship2 | 2026-11-29 | home remote | PASS | 5f442f6efbc4cc4a30c3b39fd5fb91eb7c1dac213c0a6ff7bfee5e188bc34976 | Installed byte match (SYS_BYTES_MATCH) | Previous 3.4 (013b297)
+Windows Server 2003 Standard x86 | F6 | nvme34t-b-s2003-r11 | 2026-11-29 | box3 | PASS | e7f6c6958403bb89f9f34bb728e3b553dddb4621ff92251e0b5c4942d0d64c0e | Installed byte match (SYS_BYTES_MATCH) | Previous 3.4 (013b297)
+Windows Server 2003 Standard x86 | F6 rdisk | nvme34t-b-s2003-rdisk-r11 | 2026-11-29 | box3 | PASS | e7f6c6958403bb89f9f34bb728e3b553dddb4621ff92251e0b5c4942d0d64c0e | Installed byte match (SYS_BYTES_MATCH) | Previous 3.4 (013b297)
+
+Leg (c) checked reading, changing and restoring settings. Namespace 1
+disappeared with OFF set and returned after restoring the settings and
+restarting. The control namespace remained readable. The Namespaces tab
+runs also verified the installed property-page DLL.
+
+OS | Leg | Run ID | Date | Machine | Result | Driver SHA-256 | SHA-256 evidence | Build
+Windows 98 SE | nvmecfg | nvme34t-c-nvmecfg-98se-fix1 | 2026-11-29 | home remote | PASS | d08a1e4b5f38a019385dc44e3c0750bcdcdbdb970e7fa30632a4d0109517a907 | Verified staged medium | Previous 3.4 (013b297)
+Windows Me | nvmecfg | nvme34t-c-nvmecfg-me-fix1 | 2026-11-29 | home remote | PASS | d08a1e4b5f38a019385dc44e3c0750bcdcdbdb970e7fa30632a4d0109517a907 | Verified staged medium | Previous 3.4 (013b297)
+Windows 2000 SP4 x86 | nvmecfg | nvme34t-c-nvmecfg-w2k-ship | 2026-11-29 | this PC | PASS | e7f6c6958403bb89f9f34bb728e3b553dddb4621ff92251e0b5c4942d0d64c0e | Verified staged medium | Previous 3.4 (013b297)
+Windows 2000 SP4 x86 | nvmewpp | nvme34t-c-nvmewpp-w2k-ship | 2026-11-29 | this PC | PASS | e7f6c6958403bb89f9f34bb728e3b553dddb4621ff92251e0b5c4942d0d64c0e | Verified staged medium | Previous 3.4 (013b297)
+Windows XP SP3 x86 | nvmecfg | nvme34t-c-nvmecfg-xp-ship2 | 2026-11-29 | home remote | PASS | e7f6c6958403bb89f9f34bb728e3b553dddb4621ff92251e0b5c4942d0d64c0e | Verified staged medium | Previous 3.4 (013b297)
+Windows XP SP3 x86 | nvmewpp | nvme34t-c-nvmewpp-xp-ship2 | 2026-11-29 | home remote | PASS | e7f6c6958403bb89f9f34bb728e3b553dddb4621ff92251e0b5c4942d0d64c0e | Verified staged medium | Previous 3.4 (013b297)
+Windows XP SP2 x64 | nvmecfg | nvme34t-c-nvmecfg-xp64-pkg3 | 2026-11-29 | this PC | PASS | 5f442f6efbc4cc4a30c3b39fd5fb91eb7c1dac213c0a6ff7bfee5e188bc34976 | Verified staged medium (pkg3 package) | Previous 3.4 (013b297)
+Windows XP SP2 x64 | nvmewpp | nvme34t-c-nvmewpp-xp64-ship | 2026-11-29 | box3 | PASS | 5f442f6efbc4cc4a30c3b39fd5fb91eb7c1dac213c0a6ff7bfee5e188bc34976 | Verified staged medium | Previous 3.4 (013b297)
+Windows NT 3.51 | nvmecfg | nvme34t-c-nvmecfg-nt351-pkg3 | 2026-11-29 | this PC | PASS | 40a39805c8b40a697c2fd76ed319b6f7c31eca456b7d010c8b9d90950cdc0961 | Verified staged medium (pkg3 package) | Previous 3.4 (013b297)
+Windows NT 4.0 | nvmecfg | nvme34t-c-nvmecfg-nt4-pkg3 | 2026-11-29 | this PC | PASS | 40a39805c8b40a697c2fd76ed319b6f7c31eca456b7d010c8b9d90950cdc0961 | Verified staged medium (pkg3 package) | Previous 3.4 (013b297)
+
+Controller and Thunderbolt tests
+
+OS | Leg | Run ID | Date | Machine | Result | Driver SHA-256 | SHA-256 evidence | Build
+Windows 98 SE | G1 VSD | nvme34t-g1-fix1 | 2026-11-29 | home remote | PASS | d08a1e4b5f38a019385dc44e3c0750bcdcdbdb970e7fa30632a4d0109517a907 (MPD), 2b47e65368d8b240a1efb21637da99860c313a80c6360927f72307c93fdcabe4 (VxD) | Guest-read installed files | Previous 3.4 (013b297)
+Windows 98 SE | G2 drop recovery | nvme34t-g2-fix2 | 2026-11-29 | home remote | PASS | d08a1e4b5f38a019385dc44e3c0750bcdcdbdb970e7fa30632a4d0109517a907 (MPD), 2b47e65368d8b240a1efb21637da99860c313a80c6360927f72307c93fdcabe4 (VxD) | Guest-read installed files | Previous 3.4 (013b297)
+Windows Me | G3 drop recovery | nvme34t-g3-fix1 | 2026-11-29 | home remote | PASS | d08a1e4b5f38a019385dc44e3c0750bcdcdbdb970e7fa30632a4d0109517a907 | Guest-read installed file | Previous 3.4 (013b297)
+Windows XP SP3 x86 | G4 TB3 removal | nvme34t-g4-ship2 | 2026-11-29 | home remote | PASS | e7f6c6958403bb89f9f34bb728e3b553dddb4621ff92251e0b5c4942d0d64c0e | Verified staged medium | Previous 3.4 (013b297)
+Windows 7 SP1 x86 | G5 TB3 removal | nvme34t-g5-fix1 | 2026-11-29 | home remote | PASS | e7f6c6958403bb89f9f34bb728e3b553dddb4621ff92251e0b5c4942d0d64c0e | Verified staged medium | Previous 3.4 (013b297)
+Windows XP SP3 x86 | L1 TB3 | nvment-tb-L1-ship | 2026-11-29 | box3 | PASS | e7f6c6958403bb89f9f34bb728e3b553dddb4621ff92251e0b5c4942d0d64c0e | Verified staged medium | Previous 3.4 (013b297)
+Windows 7 SP1 x86 | L2 TB3 | nvment-tb-L2-ship | 2026-11-29 | box3 | PASS | e7f6c6958403bb89f9f34bb728e3b553dddb4621ff92251e0b5c4942d0d64c0e | Verified staged medium | Previous 3.4 (013b297)
+Windows 2000 SP4 x86 | L5 TB3 | nvment-tb-L5-ship2 | 2026-11-29 | home remote | PASS | e7f6c6958403bb89f9f34bb728e3b553dddb4621ff92251e0b5c4942d0d64c0e | Verified staged medium | Previous 3.4 (013b297)
+Windows Vista SP2 x86 | L7 TB3 | nvment-tb-L7-ship | 2026-11-29 | box3 | PASS | e7f6c6958403bb89f9f34bb728e3b553dddb4621ff92251e0b5c4942d0d64c0e | Verified staged medium | Previous 3.4 (013b297)
+Windows 2000 SP4 x86 | Hot plug, both modes | nvme34t-cxh-w2k-ship | 2026-11-29 | this PC | PASS | e7f6c6958403bb89f9f34bb728e3b553dddb4621ff92251e0b5c4942d0d64c0e | Verified staged medium | Previous 3.4 (013b297)
+Windows XP SP3 x86 SMP | Hot plug, both modes | nvme34t-cxh-xp-ship | 2026-11-29 | home remote | PASS | e7f6c6958403bb89f9f34bb728e3b553dddb4621ff92251e0b5c4942d0d64c0e | Verified staged medium | Previous 3.4 (013b297)
+
+G1 used the Windows 98 SE pc guest. The VSD registered with IOS
+and claimed the disk. Read and write requests of 64 KiB through 2 MiB
+reached the controller at the tested sizes. Guest and offline data
+comparisons passed, and the guest shut down cleanly.
+
+The G2 and G3 rigs use q35 guests with emulated USB4 tunnel loss.
+G2 reported write errors at 3659 ms and 3334 ms, and G3 at 3287 ms and
+3830 ms. The drop and swap-drop were bounded and both probes logged
+I/O end in each run. Windows Run remained responsive, the original drive
+passed the 1 MiB recovery compare and the old volume rejected I/O with
+the replacement attached. The replacement disk was unchanged in the
+offline comparison. The observed rejection may occur above the miniport.
+G2 finished at 17:29:24 with exit 0. The queue log reports
+"fixed MPD recovery verdict PASS" and records the guest file digests.
+Evidence is on the home remote at
+D:\remote-usage\scratch\nvme34t\cxG2\g\results\nvme34t-g2-fix2.
+
+G4 and G5 held tagged GATE.BIN writes at the expected LBA before emulated
+TB3 removal. The held writes failed, the original drive passed the
+replug compare and the replacement disk was unchanged. L1, L2, L5 and L7
+checked NHI start, filter and tunnel enumeration, NVMe volume discovery
+and write/read. L2 and L7 also checked removal from the device tree.
+
+The Windows 2000 and XP controller hot-plug runs used HOTPLUG=1 (called
+default in the fixture) and HOTPLUG=2 (write-through). Both passed.
+Four held writes replayed in order after a short drop, a Get Features
+request worked with a write held and the namespace counts went 1/2,
+1/0, 1/2. The write-through run checked delayed shutdown status and
+Identify across 32 namespaces. Permanent PCI disappearance in the
+default mode and a dark BAR in write-through produced write errors.
+Both modes verified all 64 original blocks after the original drive
+returned, rejected writes after a drive swap and verified that the
+replacement image was unchanged. These were emulated faults with the
+adapter loaded. Real hardware removal, power loss, port-driver restart
+with queued I/O, unset HOTPLUG and HOTPLUG=0 remain outside those runs.
+
+Superseded runs and rig faults
+
+- The 013b297 MPD runs supersede nvme34t-a-98se-pkg4,
+  nvme34t-a-me-pkg4bn, nvme34t-c-nvmecfg-98se-ship,
+  nvme34t-c-nvmecfg-me-ship and nvme34t-g1-pkg4. The original
+  nvme34t-a-me-pkg4 attempt lost QMP at final power-off. Its retry
+  nvme34t-a-me-pkg4bn passed. The old G1 claim trace came from an
+  instrumented VSD. The VSD claim on 013b297 is recorded in G1 fix1.
+- nvme34t-g2-fix1 failed on home remote on 2026-11-29 after verifying
+  the installed 013b297 MPD (SHA-256 as in the passing G3 row) and VSD.
+  Start > Favorites stole Run focus before the drop gate. The passing
+  G2 rerun cleared the Start menu and verified Run focus.
+- nvme34t-g4-ship failed on home remote on 2026-11-29 because the
+  replacement comparison referenced a local baseline path. The staged
+  x86 SYS matched the 013b297 digest (SHA-256 prefix e7f6c695).
+  nvment-tb-L5-ship failed on home remote on the same date before guest
+  boot because the Cirrus ROM was missing. Both were superseded by
+  their -ship2 runs.
+- The XP F6 and rdisk -ship attempts on this PC and the
+  Server 2003 -r10 attempts on box3 were cancelled on 2026-11-29, as
+  were nvme34t-c-nvmecfg-xp-ship on box3 and
+  nvme34t-c-nvmewpp-xp-ship on home remote. The completed -ship2 and
+  -r11 rows supersede them.
+
+Historical 3.4 development evidence
+
+The 2026-11-28 pre-hot-plug runs and the separate controller fixture
+builds are earlier-build evidence. The pre-hot-plug i386 SYS began
+c5588cf1, and the relocatable MPD used in the 9x runs began 62e454c2.
+G2/G3-r5 failed the then-required live Identify check and G2/G3-r6
+passed on that earlier MPD. The first G4 failed to hold a fetched write
+after install. G4-r2n was launched and cancelled before removal testing.
+Earlier G4/G5 and L1/L2/L5/L7 results are superseded by the rows above.
+The earlier Server 2003 setup attempts are also superseded.
+
+The separate 2000/XP fixture SYS (e832dbf0) differed from the release
+in PE metadata. The cancelled r6 fixture build (8f2bbb53) never
+launched. The successful Windows 2000 r12 and XP r9 and repro4 runs
+and the partial or failed fixture runs are superseded by the
+013b297 controller runs. Run-dialog focus, Windows 2000 Unsafe
+Removal and a late XP hardware wizard accounted for several partial
+fixture runs.
+
+The source-level completion bench and class-driver sample analysis
+during 3.4 development covered superseded writes. The miniport uses
+CHECK CONDITION with sense 05/20/00 when autosense is available and
+the buffer is at least 14 bytes. With no usable autosense buffer it
+returns INVALID_REQUEST with zero sense length. Retry behavior in the
+actual Windows port and class stacks, including 9x IOS, remains open.
+The VSD source test suite recorded 433 checks with zero failures during
+3.4 development.
+
+Two cases still lack guest proof.
+
+- Superseded writes. The cxh rig freezes the old I/O queues or holds
+  disjoint batches, and G2 gates the tunnel. The rigs cannot complete a
+  newer overlapping write while the older write remains tracked.
+- Windows 9x miniport refusal of a swapped drive. G2/G3 retire the
+  endpoint and can show Identify and stale-volume failure. The rigs
+  cannot keep the original adapter instance active through the swap
+  or observe a refusal from the miniport itself.
+
+Open coverage includes live PnP stop/resume with outstanding I/O,
+return of a missing VMD endpoint, recovery on real hardware, and
+9x INT 13h access and adapter-state transitions after a drop.
+
+Windows 95 remains beta. Its unaligned-buffer results from 2026-11-22
+used an earlier MPD and are recorded under historical 3.3 results.
+
+Historical test results for 3.3 (2026-11-09)
 ===========================
 
 Regression with the four release drivers of this round (2026-11-23)
@@ -9,7 +267,7 @@ Regression with the four release drivers of this round (2026-11-23)
   RST remapping models) are in tests/qemu/qemu-8.2.2-tests.patch
   (against the QEMU 8.2.2 source).
 - NT 4.0 SP1: AHCINT (system disk and a data disk on ich9-ahci), IDENT
-  (PIIX3 secondary), NVMENT, MMCSDNT (sdhci-pci) in one boot: four data
+  (PIIX3 secondary), RDC NVMe driver for Windows, MMCSDNT (sdhci-pci) in one boot: four data
   volumes, each TAG.TXT read.
 - NT 3.51 (MPS HAL, 2 CPUs, system disk on the ICH5 PATA model through
   IDENT, no PIIX IDE): the same four data disks, each TAG.TXT read.
@@ -28,7 +286,7 @@ Windows 7 and Vista, second round (2026-11-23)
   first round the AHCI and SD disks had been read through msahci and
   sdbus; pnputil installs no driver over Windows' own signed one, so
   this round forces each driver with instdrv (SetupAPI, the INF of
-  bin\2KXP).
+  the 2000/XP release media).
 - AHCINT as the boot controller: installed on the ich9-ahci (ICH8M
   2829) with the system disk on the PIIX3, shut down, the system disk
   moved to that controller's port 0: Windows 7 booted through AHCINT
@@ -36,11 +294,11 @@ Windows 7 and Vista, second round (2026-11-23)
   resumed (hibt: "resumed"), volumes read again; then a bug check
   (crashme.sys): after the restart C:\Windows\MEMORY.DMP (124 MB) and
   a minidump were there.
-- NVMENT as the boot controller: the system disk moved to the NVMe
-  controller: booted through NVMENT, hibernated and resumed, crash dump
+- RDC NVMe driver for Windows as the boot controller: the system disk moved to the NVMe
+  controller: booted through the NVMe miniport, hibernated and resumed, crash dump
   written (MEMORY.DMP and a second minidump).
 - IDENT as the boot controller (PIIX3), IDENT also on the ICH5, MMCSDNT
-  on the SDHCI, with AHCINT and NVMENT: one boot with all four drivers,
+  on the SDHCI, with AHCINT and RDC NVMe driver for Windows: one boot with all four drivers,
   TAG.TXT read on every data disk before and after hibernation; crash
   dump written through IDENT.
 - Windows Vista SP2 x86 (Microsoft's IE7 test virtual machine, archive.org
@@ -49,7 +307,7 @@ Windows 7 and Vista, second round (2026-11-23)
   PIIX3 asked for a restart and Windows Vista then booted through IDENT;
   hibernated and resumed, two crash dumps written through IDENT. Vista's
   pnputil installs nothing on a device without a class (NVMe, VMD);
-  instdrv with the INF's class set on the device first did: NVMENT on
+  instdrv with the INF's class set on the device first did: RDC NVMe driver for Windows on
   the NVMe controller and on the Intel VMD. One boot: TAG.TXT read on
   the SD, AHCI, IDE, NVMe and VMD disks.
 - Windows 10 x64 (1803, build 17134, MSEdge test VM, UEFI with OVMF):
@@ -95,9 +353,10 @@ Unaligned buffers on Windows 9x (2026-11-22)
 
 - QEMU 8.2 patched with a strict NVMe mode (QEMU_NVME_STRICT): a PRP
   entry that is not dword aligned is logged and fails the command.
-- Windows 95: odd95.exe on an NVMe namespace (24 MB file read at +1 and
-  +3, written from +1). Before: 23 violations, data shifted. This
-  release: 0 violations, every byte equal.
+- Windows 95 beta, earlier MPD: odd95.exe on an NVMe namespace
+  (24 MB file read at +1 and +3, written from +1). Before the fix,
+  23 violations and shifted data. With the earlier fixed MPD,
+  zero violations and every byte equal.
 
 Intel VMD (2026-11-23)
 
@@ -106,7 +365,7 @@ Intel VMD (2026-11-23)
   SeaBIOS does not see the domain, so nothing in it is programmed at
   boot). NVMe controllers behind root ports (pci-bridge) in the domain,
   FAT16 namespaces with PLAIN.TXT / TWO.TXT.
-- NT 4.0 SP1 (nt4all, NVMENT as ultra24f.sys), two NVMe controllers
+- NT 4.0 SP1 (nt4all, the NVMe miniport as ultra24f.sys), two NVMe controllers
   behind two root ports: "VMD domain assigned: 2 NVMe controller(s), #0
   at E1:00.0", the second adapter "set-up kept ... #1 at E2:00.0", both
   in Fast Polling; D: and E: listed with their files.
@@ -130,7 +389,7 @@ Intel RST NVMe remapping (2026-11-23)
   (QEMU_AHCI_REMAP=2, ID 8086:2822 class 01-04): ABAR of 512 KB, VSCAP
   bit 0, REMAP_CAP and the class codes, an NVMe controller on its hidden
   bus behind the window at 16 KB, a SATA disk on port 0.
-- NT 4.0 SP1, AHCINT and NVMENT on the same function: D: the SATA disk
+- NT 4.0 SP1, AHCINT and RDC NVMe driver for Windows on the same function: D: the SATA disk
   (TWO.TXT) through AHCINT, E: the remapped NVMe namespace (PLAIN.TXT)
   through NVMENT.
 
@@ -143,7 +402,7 @@ TRIM mode and trimnt (IDENT GitHub issue #2; 2026-11-09)
   emulated disk shows as a smaller allocation of the image file (du).
 - Windows 2000 (w2k-hib, the four 1.3/1.8/3.3 release drivers): 200 MB
   disks on AHCI port 1 (AHCINT), the PIIX3 primary master (IDENT) and
-  NVMe (NVMENT), a 256 MB SD card on sdhci-pci (MMCSDNT). trimnt D: to
+  NVMe (RDC NVMe driver for Windows), a 256 MB SD card on sdhci-pci (MMCSDNT). trimnt D: to
   G: found each disk's adapter and address through
   IOCTL_SCSI_GET_ADDRESS ("D:\ is on Scsi0: path 0 target 1 lun 0",
   ...), switched TRIM mode on on that adapter only, filled 199 MB (SD:
@@ -179,7 +438,7 @@ TRIM mode and trimnt (IDENT GitHub issue #2; 2026-11-09)
 - Windows XP x64 SP1 (system disk on IDENT, PIIX3 primary master; the
   release drivers of this version): 200 MB FAT16 disks on the PIIX3
   secondary master (IDENT), AHCI port 0 (AHCINT) and NVMe namespace 1
-  (NVMENT), a 128 MB SD card (MMCSDNT); trimnt.exe (32-bit, under
+  (RDC NVMe driver for Windows), a 128 MB SD card (MMCSDNT); trimnt.exe (32-bit, under
   WOW64): each found its adapter, "volume full", trimmed 199 / 199 /
   199 / 127 MB; image files 204800 KB -> 2624 KB (IDE), 2624 KB (AHCI),
   7416 KB (NVMe).
@@ -210,13 +469,13 @@ Windows NT 4.0 SP1, the four drivers of this release (2026-11-09)
 - bench.exe (write stamped data, read back and compare, 64 MB area) at
   the same time on a 256 MB disk on AHCI port 1 (AHCINT, now 512 KB per
   request with 136-entry command tables on NT 4.0) and a 256 MB NVMe
-  namespace (NVMENT, four I/O queue pairs): BENCH OK, 0 errors, 0 bad on
+  namespace (RDC NVMe driver for Windows, four I/O queue pairs): BENCH OK, 0 errors, 0 bad on
   both. QUERY_INFO afterwards: "queues 4 x 64 entries, deepest 32".
 - bench.exe on a 256 MB SD card (MMCSDNT, 512 KB per request, ADMA2
   with 160 descriptors): BENCH OK, 0 errors, 0 bad.
 - trimnt on FAT16 volumes of all three (see TRIM mode above).
 
-Regression of AHCINT 1.8, IDENT 1.3, MMCSDNT 1.3 and NVMENT
+Regression of AHCINT 1.8, IDENT 1.3, MMCSDNT 1.3 and RDC NVMe driver for Windows
 3.3 together (2026-11-09)
 
 - bench.exe on raw 256 MB disks (write stamped data, read back and
@@ -224,7 +483,7 @@ Regression of AHCINT 1.8, IDENT 1.3, MMCSDNT 1.3 and NVMENT
   filled 200 MB FAT16 disks of each driver (see TRIM above), QEMU 8.2.
 - Windows XP x64 SP1: IDENT system disk (PIIX3 primary master), bench
   at the same time on the PIIX3 secondary slave (IDENT), AHCI port 1
-  (AHCINT) and NVMe namespace 2 (NVMENT, four I/O queue pairs, deepest
+  (AHCINT) and NVMe namespace 2 (RDC NVMe driver for Windows, four I/O queue pairs, deepest
   queue 32): BENCH OK on all three. cdichk64.exe and cdichk.exe (WOW64),
   the CrystalDiskInfo paths through \\.\PhysicalDriveN: ATA_PASS_THROUGH
   IDENTIFY / SMART RETURN STATUS / SMART READ DATA / READ LOG EXT /
@@ -236,10 +495,10 @@ Regression of AHCINT 1.8, IDENT 1.3, MMCSDNT 1.3 and NVMENT
   run (see IDENT 1.3), handled; no errors.
 - Windows 2000 SP4 (system disk on AHCINT): bench at the same time on
   AHCI port 2 (AHCINT), the PIIX3 primary master (IDENT) and NVMe
-  namespace 2 (NVMENT): BENCH OK on all three; cdichk.exe OK as on
+  namespace 2 (RDC NVMe driver for Windows): BENCH OK on all three; cdichk.exe OK as on
   XP x64.
 - Windows NT 4.0 SP1: see "Windows NT 4.0 SP1, the four drivers of this
-  release" (AHCINT, MMCSDNT, NVMENT) and the IDENT throughput runs.
+  release" (AHCINT, MMCSDNT, RDC NVMe driver for Windows) and the IDENT throughput runs.
 - Windows NT 3.51 SP5 (-icount shift=auto,sleep=off, which the stock
   NT 3.x kernels need in this emulator): system disk on AHCI port 0
   with AHCINT as atapi.sys, IDENT, NVMENT and MMCSDNT as three further
@@ -247,7 +506,7 @@ Regression of AHCINT 1.8, IDENT 1.3, MMCSDNT 1.3 and NVMENT
   master, IDENT with queued requests): "volume full", "trimmed 199 MB",
   image 204800 KB -> 3420 KB. bench.exe one after the other on AHCI
   port 1 (AHCINT), the PIIX3 primary master (IDENT), the NVMe namespace
-  (NVMENT, 4 queues x 64, deepest 12) and the SD card (MMCSDNT): BENCH
+  (RDC NVMe driver for Windows, 4 queues x 64, deepest 12) and the SD card (MMCSDNT): BENCH
   OK on all four.
   The first boot of that setup with IDENT 1.2's logic turned the
   "atapi" service (AHCINT) off and the next boot stopped with 0x7B; with
@@ -262,12 +521,12 @@ Regression of AHCINT 1.8, IDENT 1.3, MMCSDNT 1.3 and NVMENT
 - Windows 95 (system disk on the PIIX3 IDE, the ICH9 AHCI shown as
   ICH8M with prog-if 0, a 64 MB FAT disk on AHCI port 1, AHCINT9X of
   this version): copy to D: and FC /B of WIN.COM and REGEDIT.EXE: no
-  differences. IDENT9X, MMCSD9X and NVMENT9X were not run in this
+  differences. IDENT9X, MMCSD9X and the Windows 9x miniport were not run in this
   round.
 
 Short round on every system, release builds (2026-11-09)
 
-- The binaries of bin\ (AHCINT 1.8, IDENT 1.3, NVMENT 3.3,
+- The shipped binaries (AHCINT 1.8, IDENT 1.3, RDC NVMe driver for Windows 3.3,
   MMCSDNT 1.3), QEMU 8.2. TRIM disks: random-filled raw images with
   one FAT partition (discard=unmap); bench disks: 256 MB raw images
   (write, verify, sequential and random reads at queue depth 1 to 32,
@@ -277,18 +536,18 @@ Short round on every system, release builds (2026-11-09)
   204800 KB -> 6460 / 3420 / 7416 KB (the SD image stays allocated, as
   before). bench on AHCI, IDE and NVMe: BENCH OK. cdichk: all SMART paths
   OK on the ATA disks, NvmeMini identify and health log on both NVMe
-  namespaces. NVMENT: 4 queues x 64 entries, deepest 16.
+  namespaces. RDC NVMe driver for Windows: 4 queues x 64 entries, deepest 16.
 - XP x64 (system disk on IDE through IDENT): the same; trimmed 199 (IDE)
   / 196 (AHCI, FAT32) / 127 (SD) / 199 (NVMe) MB, BENCH OK on AHCI, IDE
   and NVMe, cdichk64 and cdichk (WOW64) alike, IDENT nested 0.
 - Windows NT 4.0 SP1 (AHCINT as atapi.sys on the system disk, IDENT as
-  Ultra14f, NVMENT as Ultra24f, MMCSDNT as Ultra124): trimnt on AHCI,
+  Ultra14f, the NVMe miniport as Ultra24f, MMCSDNT as Ultra124): trimnt on AHCI,
   IDE and NVMe trimmed 159 MB each (images 163840 KB -> 2940 / 2940 /
   6128 KB); bench OK on AHCI, IDE, NVMe and SD.
 - Windows NT 3.51 (same mapping, -icount): trimnt on AHCI, IDE and NVMe
   trimmed 159 MB each; bench OK on AHCI, IDE, NVMe and SD.
 - Windows NT 3.1 (IDENT as Aha154x on the system disk, AHCINT as
-  Ultra124, MMCSDNT as Ultra14f, NVMENT as Ultra24f; no -icount: with
+  Ultra124, MMCSDNT as Ultra14f, the NVMe miniport as Ultra24f; no -icount: with
   it NT 3.1 ignores the keyboard at the logon box, without it the logon
   works): trimnt stopped at once with "write error 123": its file names
   (TRIM00000.TMP) were not 8.3, and FAT on NT 3.1 has no long names.
@@ -301,14 +560,14 @@ Short round on every system, release builds (2026-11-09)
   0x7B: on NT 3.x the first adapter that loads holds Harddisk0, which
   multi(0)disk(0)rdisk(0) names, so the driver of the system disk has to
   load first (lowest Tag in its group).
-- Windows 95 RTM (system disk on the PIIX3): MMCSD9X and NVMENT9X
+- Windows 95 RTM (system disk on the PIIX3): MMCSD9X and the Windows 9x miniport
   installed through New Hardware Found (Have Disk), IDENT9X on the PCI
   IDE controller (Device Manager, Change Driver, Have Disk; the system
   disk and a data disk on the secondary channel then run through it,
   Performance: "configured for optimal performance"). fio95 (a 40 MB
   file written in 64 KB pieces, read back and compared, 2000 random 4 KB
   rewrites, compared again; tools of the test bench) on a 64 MB FAT16
-  data disk of each: AHCINT9X, IDENT9X, MMCSD9X, NVMENT9X FIO OK, no
+  data disk of each: AHCINT9X, IDENT9X, MMCSD9X, the Windows 9x miniport FIO OK, no
   errors, no bad data (write 10.9 / 13.8 / 2.5 / 9.1 MB/s, 500 / 908 /
   352 / 456 random writes per second). Copy and FC /B of WIN.COM and
   REGEDIT.EXE as well: no differences.
@@ -320,9 +579,9 @@ Short round on every system, release builds (2026-11-09)
   error detected at nvme_io_xfer" in its debug log: it refuses the
   buffer, which is not dword-aligned), so Windows kept an MS-DOS
   compatibility-mode drive for the NVMe disk. Its accesses went through
-  the BIOS, which rang the doorbells of queue ID 1, nvment9x's queue:
+  the BIOS, which rang the doorbells of queue ID 1, the Windows 9x miniport's queue:
   the controller ran stale entries and completed them to the driver.
-  Next build: nvment9x's queue on ID 2, queue 1 left out: no exception,
+  Next build: the Windows 9x miniport's queue on ID 2, queue 1 left out: no exception,
   but each BIOS command waited 5 s for its timeout, and DOS retried
   (with floppy resets): a DIR of the compatibility-mode drive took
   minutes. Final build: queue 1 set up again on the BIOS's memory at the
@@ -332,9 +591,9 @@ Short round on every system, release builds (2026-11-09)
   The batch (DIR of D:, E:, F:, copy and FC /B on D: and F:) then ran in
   2 s instead of more than 5 minutes; no BIOS timeout in SeaBIOS's log;
   the compatibility-mode drive D: copies and compares correctly (through
-  the BIOS), F: is nvment9x's drive. fio95 on F:: FIO OK (write 11.8
+  the BIOS), F: is the Windows 9x miniport's drive. fio95 on F:: FIO OK (write 11.8
   MB/s, 412 random writes per second). With a strict boot order there is
-  only the nvment9x drive (D:): FIO OK as above.
+  only the Windows 9x miniport drive (D:): FIO OK as above.
   The NT builds are byte-identical to the ones tested above.
 
 Hibernation on Windows 2000 and XP x64 (2026-11-03)
@@ -351,7 +610,7 @@ Hibernation on Windows 2000 and XP x64 (2026-11-03)
   management, NVMe HMB 8 MB and APST): system disk on AHCINT (ICH9
   port 0), 256 MB disks on AHCI port 1 (AHCINT), on the PIIX3 primary
   and secondary master (IDENT; the CD as secondary slave), an NVMe
-  namespace (NVMENT) and an SD card on sdhci-pci (MMCSDNT). Power
+  namespace (RDC NVMe driver for Windows) and an SD card on sdhci-pci (MMCSDNT). Power
   capabilities S3 1 S4 1, hibernation file reserved. bench.exe on the
   five data disks, hibernate, resume, bench again, hibernate, resume,
   bench again: all without errors; DRIVER.CAB from the CD and FC: equal
@@ -362,7 +621,7 @@ Hibernation on Windows 2000 and XP x64 (2026-11-03)
   ADSE were cleared (full power).
 - XP x64 (512 MB, stock QEMU): system disk on IDENT (PIIX3 primary
   master), data disks on the primary slave and secondary master
-  (IDENT), AHCI port 1 (AHCINT) and NVMe (NVMENT), the CD as secondary
+  (IDENT), AHCI port 1 (AHCINT) and NVMe (RDC NVMe driver for Windows), the CD as secondary
   slave. S4 1, hibernation file reserved; the same two cycles with
   bench.exe before and after each: all without errors, then DRIVER.CAB
   and FC equal, IDENTIFY through each \\.\PhysicalDriveN.
@@ -392,7 +651,7 @@ SMART through the disk on XP x64 (added to 3.2, 2026-11-03)
   QEMU's PIIX3: system disk on the IDE primary master (IDENT), 256 MB
   disks as primary slave and secondary master, the XP x64 CD as
   secondary slave, a 256 MB disk on ICH9 AHCI port 1 (AHCINT), a 256 MB
-  NVMe namespace (NVMENT); the three drivers installed with their INFs
+  NVMe namespace (RDC NVMe driver for Windows); the three drivers installed with their INFs
   through SetupAPI. Release builds: bench.exe on the four data disks,
   DRIVER.CAB from the CD and FC: equal; IDENTIFY through
   SMART_RCV_DRIVE_DATA on \\.\PhysicalDrive0-4 returned each disk's own
@@ -446,7 +705,7 @@ Windows 9x defaults (added to 3.2, 2026-11-02)
   the IRQ=1 opt-in is gone); when interrupts do not arrive the driver
   goes back to Fast Polling as on the other systems.
 - Not run on 9x in this round (no image with an NVMe controller set up
-  for NVMENT9X here).
+  for the Windows 9x miniport here).
 - Release build of this version on Windows 2000 (NVMe data disk,
   ADMIN=1): bench without errors (err 0 bad 0 at every step), the port
   program lists the controller and its namespace.
@@ -579,8 +838,8 @@ check, namespaces of 2 TB and more, 32 controllers
   the main INF (the F6 copies differ only in their source paths).
 
 Builds tested
-- bin\2KXP\i386\nvment.sys, bin\2KXP\amd64\nvment.sys, bin\NT\nvment.sys
-  and bin\9X\nvment9x.mpd were built from these sources with MinGW-w64
+- The i386 and amd64 2000/XP nvment.sys, the NT nvment.sys
+  and the 9x nvment9x.mpd were built from these sources with MinGW-w64
   (GCC 13; -mrtd for x86) against import libraries made from the
   targets' own SCSIPORT.SYS / NTOSKRNL.EXE (SCSIPORT.PDR's NT 4.0
   interface for 9x). Every binary carries the 3.0 version resource
@@ -606,7 +865,7 @@ Windows 2000 (5.0.2195), system disk on AHCI with AHCINT, NVMe data disk
   finds no problem.
 - SRB_FUNCTION_SHUTDOWN at system shutdown: shutdown notification
   (CC.SHN) sent, controller shut down.
-- Release build (bin\ as shipped) on Windows 2000 next to AHCINT, IDENT
+- Shipped release build on Windows 2000 next to AHCINT, IDENT
   and MMCSDNT data disks: featst RESULT OK fails=0, trimnt (image from
   63.7 MB to 17 MB allocated after the feature test), sumtool FILES 5
   ERRORS 0, CHKDSK clean. Windows 95 with the release nvment9x.mpd:
@@ -631,11 +890,11 @@ hardware.
 nvme2k 1.5 - test results (QEMU 8.2, NVMe 1.4 controller "nvme")
 
 Builds tested
-- bin\NT\nvme2k.sys (NT 3.1 - 4.0) was built from these sources with
+- The NT nvme2k.sys (NT 3.1 - 4.0) was built from these sources with
   i686 MinGW (GCC 13, -mrtd = stdcall like the DDK's /Gz) against an
   import library made from NT 3.1's own SCSIPORT.SYS; it imports nothing
   NT 3.1 lacks.
-- bin\2KXP\i386 and bin\2KXP\amd64\nvme2k.sys were built with MinGW
+- The i386 and amd64 2000/XP nvme2k.sys were built with MinGW
   (i686 / x86_64) against import libraries made from Windows 2000's and
   XP x64's SCSIPORT.SYS and NTOSKRNL.EXE.
 - The DDK projects (nt4, w2k, WDM) build the same sources; they were not
@@ -758,7 +1017,7 @@ Looking into a hang at shutdown reported on XP x64 with AHCINT 1.5
 reproduced in QEMU in any of these runs, so the change in this release
 is the one x64-only difference found in the code, not a confirmed fix.
 - XP x64 SP1, F6 installation with all four drivers on one floppy
-  (system disk on AHCI through AHCINT, an NVMe disk through NVMENT, an
+  (system disk on AHCI through AHCINT, an NVMe disk through the NVMe miniport, an
   SD card on a PCI SDHCI through MMCSDNT, PIIX3 disk and CD through
   IDENT), GUI-mode setup at Regional Options, debug builds: shutdown
   from the setup command prompt through NtShutdownSystem (power off) and
@@ -771,10 +1030,10 @@ is the one x64-only difference found in the code, not a confirmed fix.
   hang. A traced build showed the order on XP x64: the last writes and
   SYNCHRONIZE CACHE / FLUSH, then SRB_FUNCTION_SHUTDOWN (flush, standby),
   and no request after it.
-- Windows 2000 SP4, system on AHCI (AHCINT), NVMe data disk (NVMENT),
+- Windows 2000 SP4, system on AHCI (AHCINT), NVMe data disk (RDC NVMe driver for Windows),
   PIIX3 disk (IDENT): a file copy and a registry change, then shutdown
   through ExitWindowsEx: powered off, also with the spin-up delay.
-- The x64 builds of AHCINT and NVMENT used srb.h's inline register
+- The x64 builds of AHCINT and RDC NVMe driver for Windows used srb.h's inline register
   accesses (plain volatile, no compiler barrier) where the x86 builds
   call ScsiPort's functions; they now import ScsiPortReadRegisterUlong
   and ScsiPortWriteRegisterUlong as well (MMCSDNT and IDENT already

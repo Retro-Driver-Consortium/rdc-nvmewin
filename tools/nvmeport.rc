@@ -1,0 +1,36 @@
+#include <winver.h>
+#include "../src/nvmever.h"
+
+#ifdef PP_EXE
+#define PORT_FILENAME "nvmecfg.exe"
+#define PORT_DESCRIPTION "RDC NVMe driver for Windows configuration"
+#define PORT_FILETYPE VFT_APP
+#else
+#define PORT_FILENAME "nvmewpp.dll"
+#define PORT_DESCRIPTION "RDC NVMe driver for Windows property page"
+#define PORT_FILETYPE VFT_DLL
+#endif
+
+1 VERSIONINFO
+FILEVERSION NVMENT_VER_NUM
+PRODUCTVERSION NVMENT_VER_NUM
+FILEOS VOS__WINDOWS32
+FILETYPE PORT_FILETYPE
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", PORT_DESCRIPTION
+            VALUE "FileVersion", NVMENT_VER_FILE_STR
+            VALUE "InternalName", PORT_FILENAME
+            VALUE "OriginalFilename", PORT_FILENAME
+            VALUE "ProductName", "RDC NVMe driver for Windows"
+            VALUE "ProductVersion", NVMENT_VER_FILE_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

@@ -1,0 +1,12 @@
+{
+  "w2k": {
+    "file": "w2kacpi.qcow2",
+    "bytes": 943849472,
+    "sha256": "9a72a82e8ea068f1e42426e06096bb5d84ed06366cd6e448dcb3eac7902b4c52"
+  },
+  "xp": {
+    "file": "xp.qcow2",
+    "bytes": 1709047808,
+    "sha256": "533887683b6f368cfb6fe5a198b305a6d709ec97f5d3e524ccdffbab01ad236d"
+  }
+}

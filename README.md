@@ -1,21 +1,22 @@
-# NVMENT — NVMe Driver for Windows 95/98/Me and Windows NT 3.1 to 7 x64
+# RDC NVMe driver for Windows
 
-**NVMENT** is a SCSI miniport driver for NVMe SSDs. It lets Windows 95, 98 and Me, Windows NT 3.1, 3.50, 3.51 and 4.0, and Windows 2000, XP, Server 2003, Vista and 7 (x86 and x64, also Alpha AXP) install on, boot from and use NVMe drives — a storage interface that did not exist when these systems were written.
+The **RDC NVMe driver for Windows** is a SCSI miniport driver for NVMe SSDs. It lets Windows 95, 98 and Me, Windows NT 3.1, 3.50, 3.51 and 4.0, and Windows 2000, XP, Server 2003, Vista and 7 (x86 and x64, also Alpha AXP) install on, boot from and use NVMe drives — a storage interface that did not exist when these systems were written.
 
-> **NVMENT is based on [nvme2k](https://github.com/techomancer/nvme2k) by DominBear (Dominik Behr).** It continues nvme2k 1.5 under a new name, with the source layout of its sibling drivers AHCINT, IDENT and MMCSDNT, a Windows 9x build and the additions listed in the [version history](#version-history). The original copyright and the 3-Clause BSD license are kept.
+> **NVMENT, the predecessor to the RDC NVMe driver for Windows, was based on [nvme2k](https://github.com/techomancer/nvme2k) by DominBear (Dominik Behr).** The current driver continues that work with the source layout of its sibling drivers AHCINT, IDENT and MMCSDNT, a Windows 9x build and the additions listed in the [version history](#version-history). The original copyright and the 3-Clause BSD license are kept.
 
 | | |
 |---|---|
-| **Version** | 3.3 |
-| **Operating systems** | Windows 95 / 98 / Me · Windows NT 3.1 / 3.50 / 3.51 / 4.0 · Windows 2000 / XP / Server 2003 (x86, Alpha) · Windows XP x64 / Server 2003 x64 · Windows Vista / 7 (x86 tested; x64 with a test signature) |
+| **Version** | 3.4 |
+| **Operating systems** | Windows 95 (beta) / 98 / Me · Windows NT 3.1 / 3.50 / 3.51 / 4.0 · Windows 2000 / XP / Server 2003 (x86, Alpha) · Windows XP x64 / Server 2003 x64 · Windows Vista / 7 (x86, see test coverage below) |
 | **Hardware** | NVMe controllers (PCI class code `01-08-02`), NVMe 1.0 and later, up to 32 per system; also NVMe controllers behind an Intel VMD and, on NT 3.1–4.0, NVMe controllers that Intel RST remaps into the AHCI function |
 | **Devices** | Up to 32 namespaces per controller, each a disk (512, 1024, 2048 and 4096-byte LBA formats) |
-| **Binaries** | `nvment9x.mpd` (Windows 9x/Me) · `nvment.sys` (NT 3.1–4.0) · `nvment.sys` (2000/XP/2003, x86 and x64) · `nvmecfg.exe` (port program, NT 3.1–4.0 and 9x/Me) |
-| **License** | 3-Clause BSD — see [License](#license) |
+| **Binaries** | `NVMEW9X.MPD` (Windows 9x/Me) · `NVMEWVSD.VXD` (Windows 98 SE / Me / 95: large requests) · `nvmewin.sys` (NT 3.1–4.0) · `nvmewin.sys` (2000/XP/2003, x86 and x64) · `nvmecfg.exe` (port program, NT 3.1–4.0 and 9x/Me) |
+| **License** | 3-Clause BSD, `NVMEWVSD.VXD` included — see [License](#license) |
 
 ## Highlights
 
 - **Install and boot** on every target: F6 / OEM driver disks for text-mode setup from NT 3.1 to XP x64, Have Disk for installed systems, Device Manager on Windows 9x
+- **Large requests on Windows 98 SE, Me and 95**: `NVMEWVSD.VXD`, installed with the miniport, lets requests up to 2 MiB reach it whole instead of in 63 KiB pieces. `NVMEWVSD.VXD` should increase transfer speed about 5x, from 200+ MB/s to 1000+ MB/s. See [Large requests on Windows 98 SE, Me and 95](#large-requests-on-windows-98-se-me-and-95)
 - **Queued I/O on up to four I/O queue pairs** (multi-queue, up to 252 commands outstanding) with tagged command queuing on the NT family, completed by interrupt, with a watchdog that falls back to Fast Polling where interrupts do not arrive
 - **TRIM** through Dataset Management (SCSI UNMAP), plus `tools\trimnt.exe` to deallocate the free space of a volume on systems that never send TRIM
 - **Health**: SMART through the `atapi.sys`-compatible "SCSIDISK" IOCTL, ATA PASS-THROUGH IDENTIFY/SMART, and LOG SENSE pages for temperature, wear and critical warnings
@@ -23,16 +24,18 @@
 - **Up to 32 namespaces per controller and 32 controllers**; single namespaces can be left out with `OFF=`
 - **Robust**: controller reset and recovery after a hang, namespaces with large LBA formats, controllers without namespaces handled cleanly
 - **One source tree** for all targets, with the same SCSI translation layer and IOCTL conventions as AHCINT, IDENT and MMCSDNT
-
 - **Namespaces tab in Device Manager** (2000/XP/x64): check boxes to turn single namespaces off, without editing the registry
+
 ## Quick start
+
+The 3.4 binaries and setup files are in [releases/rdc-nvmewin-3.4](releases/rdc-nvmewin-3.4/). For the shipped 3.3 binaries, see the [3.3 archive](releases/rdc-nvmewin-3.3/). The release ships without a catalog (.cat).
 
 | System | Files | How |
 |---|---|---|
-| Windows 95 / 98 / Me | `bin\9X` | [Installing on Windows 95 / 98 / Me](#windows-95--98--me) |
-| Windows NT 3.1 – 4.0 | `bin\NT\floppy` | [Installing on Windows NT](#windows-nt-31--350--351--nt-40) |
-| Windows 2000 / XP / 2003, installed | `bin\2KXP` (Have Disk) | [GUI-mode setup](#gui-mode-setup-windows-2000xpxp-x64server-2003) |
-| Windows 2000 / XP / 2003, new installation | `bin\2KXP\floppy_i386` or `floppy_amd64` (F6) | [Text-mode (F6) setup](#text-mode-f6-setup--windows-2000xpxp-x64server-2003) |
+| Windows 95 / 98 / Me | `releases\rdc-nvmewin-3.4\9X` | [Installing on Windows 95 / 98 / Me](#windows-95--98--me) |
+| Windows NT 3.1 – 4.0 | `releases\rdc-nvmewin-3.4\NT\floppy` | [Installing on Windows NT](#windows-nt-31--350--351--nt-40) |
+| Windows 2000 / XP / 2003, installed | `releases\rdc-nvmewin-3.4\2KXP` (Have Disk) | [GUI-mode setup](#gui-mode-setup-windows-2000xpxp-x64server-2003) |
+| Windows 2000 / XP / 2003, new installation | `releases\rdc-nvmewin-3.4\2KXP\floppy_i386` or `floppy_amd64` (F6) | [Text-mode (F6) setup](#text-mode-f6-setup--windows-2000xpxp-x64server-2003) |
 
 ## Contents
 
@@ -42,7 +45,7 @@
 
 ## Overview
 
-NVMENT is a SCSI miniport driver built on the classic `ScsiPort` framework (`SCSIPORT.PDR` on Windows 9x/Me, `scsiport.sys` on the NT family). It drives the NVMe controller directly — an admin queue and up to four I/O queue pairs, PRP lists for scatter/gather — and translates the SCSI requests of the Windows storage stack into NVMe commands, so an NVMe SSD looks like an ordinary SCSI disk to the class drivers and file systems of these systems.
+The driver is a SCSI miniport built on the classic `ScsiPort` framework (`SCSIPORT.PDR` on Windows 9x/Me, `scsiport.sys` on the NT family). It drives the NVMe controller directly — an admin queue and up to four I/O queue pairs, PRP lists for scatter/gather — and translates the SCSI requests of the Windows storage stack into NVMe commands, so an NVMe SSD looks like an ordinary SCSI disk to the class drivers and file systems of these systems.
 
 ### Why?
 
@@ -59,7 +62,7 @@ It seemed like a good idea at first.
   - Dataset Management (deallocate) for UNMAP and TRIM mode, NVMe Verify for VERIFY
   - Power states: power state 0 while running; START STOP UNIT and the POWER_DOWN IOCTL move the controller to its deepest non-operational state or shut it down; autonomous power state transitions (APST) on by default where the controller has them (`APST=0` off), turned off and power state 0 before a shutdown notification
   - **Host Memory Buffer** for DRAM-less SSDs (NT 3.1 to XP x64): the size the controller prefers, up to 64 MB and 1/16 of the RAM, taken from the system's contiguous memory at start and given again after every reset (`HMB=0` off, `HMB=n` at most n MB); see [Host Memory Buffer](#host-memory-buffer)
-  - Controller reset and recovery: a hung controller (CSTS.CFS, command time-outs) is reset and set up again, and outstanding requests are returned for ScsiPort to retry
+  - Controller reset and recovery: rechecks the mounted drive's identity and can replay eligible I/O after a brief dropout. A ScsiPort bus reset cancels replay and returns outstanding requests.
   - A controller without namespaces (or whose namespaces are all unusable) presents no LUN; a namespace with no capacity answers NOT READY
 
 - **SCSI translation**
@@ -87,9 +90,9 @@ It seemed like a good idea at first.
   - Both run in Fast Polling: the VMD routes only MSI/MSI-X, a remapped controller shares the AHCI interrupt
 
 - **Multi-target support from one source tree**
-  - Windows 95 / 98 / Me (x86) — `SCSIPORT.PDR` miniport (`nvment9x.mpd`)
-  - Windows NT 3.1 / 3.50 / 3.51 / NT 4.0 (x86) — `nvment.sys` (one binary for all four)
-  - Windows 2000 / XP / Server 2003 (x86, Alpha) and Windows XP x64 / Server 2003 x64 (amd64) — `nvment.sys`
+  - Windows 95 / 98 / Me (x86) — `SCSIPORT.PDR` miniport (`NVMEW9X.MPD`)
+  - Windows NT 3.1 / 3.50 / 3.51 / NT 4.0 (x86) — `nvmewin.sys` (one binary for all four)
+  - Windows 2000 / XP / Server 2003 (x86, Alpha) and Windows XP x64 / Server 2003 x64 (amd64) — `nvmewin.sys`
 
 ## Architecture
 
@@ -102,7 +105,7 @@ It seemed like a good idea at first.
                ↓                                       ↓
           SCSIPORT.PDR                            ScsiPort.sys
                ↓                                       ↓
-          nvment9x.mpd                            nvment.sys
+          NVMEW9X.MPD                            nvmewin.sys
       (SCSI miniport driver)                 (SCSI miniport driver)
                ↓                                       ↓
                └──── NVMe controller (PCI, 01-08-02) ──┘
@@ -121,10 +124,12 @@ It seemed like a good idea at first.
 | `src\nvmeutil.c`, `src\nvmeutil.h` | Helpers: PCI access, argument parsing, SMART/log page translation, signatures |
 | `src\nvmepdo.c` | 2000/XP/x64 only: `IRP_MJ_DEVICE_CONTROL` front end that passes the SMART requests of `disk.sys` and `IOCTL_ATA_PASS_THROUGH` / `IOCTL_IDE_PASS_THROUGH` on a disk on to the miniport (see [Windows 2000/XP/x64 specifics](#windows-2000xpx64-specifics)) |
 | `src\nvment.h`, `src\nvme.h`, `src\scsiext.h` | Driver structures and limits, NVMe definitions, SCSI additions |
-| `src\nvment.rc` | Version resource (`nvment.sys` / `nvment9x.mpd`) |
+| `src\nvment.rc` | Version resource (`nvmewin.sys` / `NVMEW9X.MPD`) |
 | `src\2KXP`, `src\NT`, `src\9X` | Build files per target |
-| `tools\portpage.c`, `tools\mkpp.sh` | The Device Manager page `nvmentpp.dll` for 2000/XP/x64 (see [Device Manager page](#device-manager-page)); the same source builds the page of AHCINT, IDENT, NVMENT and MMCSDNT |
-| `bin\` | Prebuilt binaries and install files |
+| `src\9X\vsd`, `tests\vsd` | `NVMEWVSD.VXD`, the IOS layer for large requests on 98 SE / Me / 95, its build and checks, and the host test of its list code (BSD-3-Clause like the rest, from xHCI98; see [Large requests on Windows 98 SE, Me and 95](#large-requests-on-windows-98-se-me-and-95)) |
+| `src\nvmever.h` | The version number (version resource and the stamp of `NVMEWVSD.VXD`) |
+| `tools\portpage.c`, `tools\mkpp.sh` | The Device Manager page `nvmewpp.dll` for 2000/XP/x64 (see [Device Manager page](#device-manager-page)); the same source builds the page of AHCINT, IDENT, MMCSDNT and the RDC NVMe driver for Windows |
+| `releases\` | Original 3.3 release and 3.4 release media |
 | `tools\trimnt.c` | TRIM of a volume's free space (all four sibling drivers) |
 
 ## Feature matrix by target
@@ -133,7 +138,7 @@ It seemed like a good idea at first.
 |---|---|---|---|
 | Build folder (sources are shared in `src\`) | `src\9X` | `src\NT` | `src\2KXP` |
 | Target define | `NVMENT_W9X`, `_WIN32_WINNT=0x400` | `_WIN32_WINNT=0x400` (NT 3.1 support built in) | `_WIN32_WINNT=0x500` |
-| Driver binary | `nvment9x.mpd` | `nvment.sys` | `nvment.sys` |
+| Driver binary | `NVMEW9X.MPD` | `nvmewin.sys` | `nvmewin.sys` |
 | I/O model | Interrupt on the device node's line; Fast Polling with `IRQ=0` | Interrupt on NT 3.50–4.0; NT 3.1 Fast Polling unless `IRQ=1`; Fast Polling with `IRQ=0` | Interrupt on the PnP-assigned line; Fast Polling in the dump stack and with `IRQ=0` |
 | Requests in flight per namespace | One | Many (tagged queuing) | Many (tagged queuing) |
 | Controller discovery | Bus:slot from `SCSIPORT.PDR`, then a bus scan (claim table for several controllers) | ScsiPort (NT 3.50+), own scan through ports `CF8h`/`CFCh` on NT 3.1 | PnP resources |
@@ -146,7 +151,7 @@ It seemed like a good idea at first.
 
 ## Known Limitations
 
-- Windows Vista and later: tested on Windows Vista SP2 x86 and Windows 7 SP1 x86 (as a data and as the boot controller, with hibernation and crash dumps); Windows 10 x64 testing was not finished; the x64 build needs test mode there (`bcdedit /set testsigning on`); Windows 8 and later were not tested
+- Windows Vista and later: The earlier boot, data, hibernation and crash-dump results are in the historical 3.3 section of TESTS.TXT. The Windows 10 x64 run in that section ended before driver testing was complete. The previous 3.4 build (013b297) was tested with emulated Thunderbolt data disks on Vista SP2 and Windows 7 SP1 x86. TESTS.TXT records all 15 release reruns on 64a5d6e as passed on the shipping files. The 3.4 x64 driver is test-signed and requires the bundled certificate and Test Mode on Vista and later x64. See [TESTS.TXT](TESTS.TXT).
 - Intel VMD on Windows Vista and later: the adapter shares a level-triggered interrupt line already in use (the ACPI SCI, else a PCI line 16–23) instead of a line of its own; its interrupt routine returns at once there, and the controller runs in Fast Polling. With no such line the VMD is not started (Code 10)
 - Multi-queue without MSI-X: ScsiPort connects one interrupt, so every I/O completion queue uses interrupt vector 0 and `HwInterrupt` processes all of them; ScsiPort calls the miniport on one processor at a time, so the queues spread the commands over the controller (more outstanding, up to 252 instead of 63) rather than over processors
 - Intel VMD on 2000/XP/x64 and 9x: the VMD is one PnP device, and the driver takes the first NVMe controller behind it; NT 3.1–4.0 take all of them. A SATA controller behind the VMD is reached on NT 3.1–4.0 only (by AHCINT). Controllers behind a VMD and remapped ones run in Fast Polling
@@ -155,22 +160,62 @@ It seemed like a good idea at first.
 - At most 32 (or 16 in the fallback) large transfers in flight at once, limited by the PRP list page pool
 - Namespace administration only through the `NvmeMini` pass-through and `nvmecfg /ns` (no Device Manager page for it); the destructive commands need `ADMIN=1`
 - Namespaces with metadata inside each block (extended LBA) or with more than 16 bytes of separate metadata per block are skipped; metadata is not passed to or from Windows (zeros on write)
-- Host Memory Buffer not on Windows 9x (the VMM's contiguous memory is not taken by the 9x build); on NT 3.1–4.0, which cannot tell the RAM size, at most 16 MB and only on a large system; tested against a QEMU patched to ask for one, not on a DRAM-less SSD
+- Host Memory Buffer not on Windows 9x (the VMM's contiguous memory is not taken by the 9x build); on NT 3.1–4.0, which cannot tell the RAM size, at most 16 MB and only on a large system; the historical 3.2 tests used a QEMU controller patched to request HMB
 - Windows 9x: `SCSIPORT.PDR` sends one request per device at a time
-- Windows 9x and BIOS-served disks: an NVMe disk the BIOS also serves through INT 13h (an NVMe option ROM, SeaBIOS) runs only through nvment9x when Windows can match it to that BIOS drive. Windows 95 reads the MBR of each BIOS drive through INT 13h at startup, before any protected-mode driver loads, and hands the drive to the protected-mode driver whose disk has the same MBR. If that BIOS read fails, the disk also appears as an MS-DOS compatibility-mode drive (as with AHCINT and MMCSDNT), which Windows serves through the BIOS. SeaBIOS 1.16.3 (QEMU 8.2) fails it: its NVMe code refuses the buffer Windows reads into, which is not dword-aligned ("internal error detected at nvme_io_xfer" in its debug log). Since 3.3 that drive works as well: after its controller reset nvment9x sets the BIOS's queue up again where the BIOS left it (see [Version history](#version-history)), and its own queue is queue ID 2. It is the same disk under a second letter, though, and each letter has its own cache: do not write to the volume through both. Turning off the BIOS's NVMe boot support (or its option ROM) avoids the second drive; with SeaBIOS, a strict boot order that lists only the system disk (`-boot strict=on`, `bootindex`) does
+- Windows 9x and BIOS-served disks: an NVMe disk the BIOS also serves through INT 13h (an NVMe option ROM, SeaBIOS) runs only through the 9x miniport when Windows can match it to that BIOS drive. Windows 95 reads the MBR of each BIOS drive through INT 13h at startup, before any protected-mode driver loads, and hands the drive to the protected-mode driver whose disk has the same MBR. If that BIOS read fails, the disk also appears as an MS-DOS compatibility-mode drive (as with AHCINT and MMCSDNT), which Windows serves through the BIOS. SeaBIOS 1.16.3 (QEMU 8.2) fails it: its NVMe code refuses the buffer Windows reads into, which is not dword-aligned ("internal error detected at nvme_io_xfer" in its debug log). Since 3.3 that drive works as well: after its controller reset the miniport sets the BIOS's queue up again where the BIOS left it (see [Version history](#version-history)), and its own queue is queue ID 2. It is the same disk under a second letter, though, and each letter has its own cache: do not write to the volume through both. Turning off the BIOS's NVMe boot support (or its option ROM) avoids the second drive; with SeaBIOS, a strict boot order that lists only the system disk (`-boot strict=on`, `bootindex`) does
 - Windows before 7 sends no TRIM: deallocation happens through UNMAP pass-through or `trimnt` only
-- APST (on by default) was run against a QEMU patched to report it, not on hardware; `APST=0` turns it off
+- The historical 3.2 APST tests used QEMU patched to report APST. `APST=0` turns it off
 - Namespaces of 2 TB and more: Windows 9x, NT 3.1–4.0, 2000 and XP x86 address at most the first 2 TB; XP x64 and Server 2003 SP1 and later see the whole namespace. See [Namespaces of 2 TB and more](#namespaces-of-2-tb-and-more)
 - QUERY_INFO reports the NSID, block size and size of the first eight namespaces only (the `NVMENT_INFO` layout is unchanged)
 - Tested primarily in virtual machines (QEMU); nvme2k was also tested on Windows 2000 RC2 on Alpha. Reports from real hardware are welcome
 
 ## Building from source
 
+The 3.4 binaries are in `releases/rdc-nvmewin-3.4`. When building from source, use the output paths in the [3.4 release file list](releases/rdc-nvmewin-3.4/README.txt).
+
+<details>
+<summary>Release 3.4 file sizes and SHA-256 hashes</summary>
+
+| Path | Bytes | SHA-256 |
+|---|---:|---|
+| `2KXP/amd64/nvmewin.sys` | 73008 | `b26c878b48fe80a3d42fe011ba17d1d8198ee5c1849b618f67946ed83f9060b3` |
+| `2KXP/amd64/nvmewpp.dll` | 30490 | `6b3403d240c0c0a2a1c672b89d14f97aea1a1aae755924258da1b1d18e78e887` |
+| `2KXP/floppy_amd64/disk1` | 0 | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` |
+| `2KXP/floppy_amd64/nvmewin.inf` | 6438 | `4bab3a3d3ec79eb145ce6fd9a46f6135f88a0c13ddfb1344ecc5caa9d3d18a17` |
+| `2KXP/floppy_amd64/nvmewin.sys` | 73008 | `b26c878b48fe80a3d42fe011ba17d1d8198ee5c1849b618f67946ed83f9060b3` |
+| `2KXP/floppy_amd64/nvmewpp.dll` | 30490 | `6b3403d240c0c0a2a1c672b89d14f97aea1a1aae755924258da1b1d18e78e887` |
+| `2KXP/floppy_amd64/txtsetup.oem` | 2681 | `563afa741c8903bbffd25f9820045596bc093c2bf5f0abf6a41323d442d1ecf6` |
+| `2KXP/floppy_i386/disk1` | 0 | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` |
+| `2KXP/floppy_i386/nvmewin.inf` | 6438 | `4bab3a3d3ec79eb145ce6fd9a46f6135f88a0c13ddfb1344ecc5caa9d3d18a17` |
+| `2KXP/floppy_i386/nvmewin.sys` | 58880 | `003259e82e8712c2ed142c7dbe262ca72ef5665bae0f0ed1567ba7d15804c698` |
+| `2KXP/floppy_i386/nvmewpp.dll` | 30450 | `278bf74b08b255f28427857f44fb4f3d5963bad8ec337f99e86e2c247f9145c1` |
+| `2KXP/floppy_i386/txtsetup.oem` | 2681 | `563afa741c8903bbffd25f9820045596bc093c2bf5f0abf6a41323d442d1ecf6` |
+| `2KXP/i386/nvmewin.sys` | 58880 | `003259e82e8712c2ed142c7dbe262ca72ef5665bae0f0ed1567ba7d15804c698` |
+| `2KXP/i386/nvmewpp.dll` | 30450 | `278bf74b08b255f28427857f44fb4f3d5963bad8ec337f99e86e2c247f9145c1` |
+| `2KXP/nvmewin.inf` | 6594 | `6340400734e4ad9e342c651de6c7c2a53c6f92dd97cc2446bd57836dae82f1c4` |
+| `2KXP/nvmewin.sys` | 58880 | `003259e82e8712c2ed142c7dbe262ca72ef5665bae0f0ed1567ba7d15804c698` |
+| `2KXP/nvmewpp.dll` | 30450 | `278bf74b08b255f28427857f44fb4f3d5963bad8ec337f99e86e2c247f9145c1` |
+| `2KXP/rdc-nvmewin-sha1-test-20000101-to-20391231.cer` | 918 | `d097c7f5897696d001d37e2a3c30d6b154746fc7f701faa0934b9b7e37e62ffb` |
+| `9X/nvmecfg.exe` | 29853 | `6b93c6a5592c2294f244a262538d41395c5b110d34b884e8f036976d9d77bfc2` |
+| `9X/nvmew9x.inf` | 1996 | `1d0ccae28e20693feb7ef4542f734770b447ca19ecdd2156ec09b4493f5b49ba` |
+| `9X/NVMEW9X.MPD` | 92672 | `34d902efe5191add355b7851b5d2098d07ec9326259ce00c28e1991fe6828683` |
+| `9X/NVMEWVSD.VXD` | 6915 | `2b47e65368d8b240a1efb21637da99860c313a80c6360927f72307c93fdcabe4` |
+| `NT/floppy/disk1` | 31 | `7ae2cfae970bba724268e17bef18b98130ded705112b5689b66f761b0dc57323` |
+| `NT/floppy/nvmewin.sys` | 55808 | `2c780f18349eb20c8aa87a773ba8f5ebe71f4600a644478eec09d517d697deac` |
+| `NT/floppy/oemsetup.inf` | 19552 | `0af69eddb999a91aaf64cc7b18937e402e793c37bd1f17b59cd06f052f35a6a1` |
+| `NT/floppy/txtsetup.oem` | 3897 | `929809d06f706d2217bbf473835fba2a52c2f9680c6f60bd0e2c947f6fe37380` |
+| `NT/nvmecfg.exe` | 29853 | `6b93c6a5592c2294f244a262538d41395c5b110d34b884e8f036976d9d77bfc2` |
+| `NT/nvmewin.sys` | 55808 | `2c780f18349eb20c8aa87a773ba8f5ebe71f4600a644478eec09d517d697deac` |
+| `NT/oemsetup.inf` | 19552 | `0af69eddb999a91aaf64cc7b18937e402e793c37bd1f17b59cd06f052f35a6a1` |
+
+</details>
+
 ### Requirements
 
 | Target | Tools |
 |---|---|
 | Windows 95 / 98 / Me | Windows 95 or 98 DDK (`MASTER.MK`, `BLOCK\LIB\scsiport.lib`), Visual C++ 2.0 or later 32-bit compiler, MASM 6.11, a Windows 9x build machine (`COMMAND.COM` batch) |
+| `NVMEWVSD.VXD` (98 SE / Me / 95) | Open Watcom 2, the Windows 98 SE DDK (its `LINK.EXE` 5.12 and block-device headers, held to their SHA-256), Python 3 and PowerShell, on a Windows host (`cmd`) |
 | Windows NT 3.1 / 3.50 / 3.51 / 4.0 | Windows NT 4.0 DDK, Visual C++ 4.x |
 | Windows 2000 / XP / Server 2003 (x86, Alpha) | Windows 2000 DDK (5.00.2195.1; RC1 for Alpha), Visual C++ 6.0 |
 | Windows XP x64 / Server 2003 x64 | Windows Server 2003 SP1 DDK (3790.1830) or WDK 6001.18002 / 7600.16385.1 |
@@ -180,14 +225,30 @@ It seemed like a good idea at first.
 
 #### For Windows 95 / 98 / Me
 
-Copy the repository's `src` folder to the build machine, edit the paths at the top of `src\9X\build.bat` (`MASM_ROOT`, `C32_ROOT`, `DDKROOT`, and `NVMENT_ROOT` = the copied `src` folder) and the library path in `nvment9x.lnk`, and run `build.bat` from a `COMMAND.COM` prompt. `set DEBUG=1` first gives a debug build. Output: `9X\nvment9x.mpd`; `nmake clean` removes the build output.
+Copy the repository's `src` folder to the build machine, edit the paths at the top of `src\9X\build.bat` (`MASM_ROOT`, `C32_ROOT`, `DDKROOT`, and `NVMENT_ROOT` = the copied `src` folder) and the library path in `nvmew9x.lnk`, and run `build.bat` from a `COMMAND.COM` prompt. `set DEBUG=1` first gives a debug build. Output: `9X\NVMEW9X.MPD`; `nmake clean` removes the build output.
+
+Before staging the miniport for release, run `nmake check-mpd` in `src\9X` on the Windows packaging host. The miniport requires a PE base relocation directory so IOS can load it away from its preferred base. Link it with `/FIXED:NO`.
+
+#### NVMEWVSD.VXD (Windows 98 SE / Me / 95)
+
+On a Windows host, not the 9x build machine (Open Watcom 2 and Python do not run there):
+
+```cmd
+set WATCOM=C:\WATCOM
+set DDK98=C:\98DDK
+src\9X\vsd\build.cmd            REM release image: src\9X\vsd\obj\NVMEWVSD.VXD
+src\9X\vsd\build.cmd qemu       REM test image, lines on QEMU's debug console (port E9h)
+tests\vsd\run.cmd               REM host test of the list and claim code
+```
+
+`DDK98` is the Windows 98 SE DDK, installed (`inc\win98`, `src\block\inc`, `bin\LINK.EXE`) or extracted from its cabinets; `stage-ddk.ps1` holds each file it takes to its SHA-256. The build runs the link checks of the layer's origin (no file-scope statics, `omfpub.py`, `omfcheck.py`, `callcheck.py`) and `check-vsd.ps1` (one DDB named `NVMEWVSD`, only the two VxD services of `vsd-services.allow`, the stamp `NVMEWVSD.VXD` and the version of `src\nvmever.h`, the claim string `nvmew9x`, every LE fixup inside its object, no debug-port write in the release image); an image that fails any of them is not left in `obj\`.
 
 #### For Windows NT 3.1 / 3.50 / 3.51 / NT 4.0
 
 ```cmd
 cd C:\DDK\bin
 setenv.bat C:\DDK free
-cd <path-to-NVMENT>\src\NT
+cd <path-to-repo>\src\NT
 build -cZ
 ```
 
@@ -198,15 +259,15 @@ The NT build runs on NT 3.1, 3.50, 3.51 and 4.0: it imports only ScsiPort functi
 ```cmd
 cd C:\NTDDK\bin
 setenv.bat C:\NTDDK free          REM or 'checked' for a debug build
-cd <path-to-NVMENT>\src\2KXP
+cd <path-to-repo>\src\2KXP
 build -cZ
 ```
 
-Output: `obj\i386\nvment.sys` (`obj\alpha\`, or the amd64 output directory of an x64 build environment). The x64 driver is built from the same folder in an amd64 ("WNET") build environment.
+Output: `obj\i386\nvmewin.sys` (`obj\alpha\`, or the amd64 output directory of an x64 build environment). The x64 driver is built from the same folder in an amd64 ("WNET") build environment.
 
 #### With MinGW-w64 (cross build)
 
-Compile every `.c` file in `src\` with `-ffreestanding -fno-builtin`, `-mrtd` on x86 (stdcall, like the DDK's `/Gz`), `_WIN32_WINNT=0x400` for the NT 3.1–4.0 build or `0x500` for 2000/XP/x64, and link against import libraries of `scsiport.sys` (and `ntoskrnl.exe` on x64). For Windows 9x add `-DNVMENT_W9X -fpack-struct=4`, use `HwInitializationDataSize` 4Ch and export `DriverEntry`. In the `-mrtd` build `__udivmoddi4` and friends must come from a stdcall-aware helper, not from libgcc. `nvment.rc` compiles with `windres` (`-DNVMENT_W9X` for `nvment9x.mpd`).
+Compile every `.c` file in `src\` with `-ffreestanding -fno-builtin`, `-mrtd` on x86 (stdcall, like the DDK's `/Gz`), `_WIN32_WINNT=0x400` for the NT 3.1–4.0 build or `0x500` for 2000/XP/x64, and link against import libraries of `scsiport.sys` (and `ntoskrnl.exe` on x64). For Windows 9x add `-DNVMENT_W9X -fpack-struct=4`, use `HwInitializationDataSize` 4Ch and export `DriverEntry`. In the `-mrtd` build `__udivmoddi4` and friends must come from a stdcall-aware helper, not from libgcc. `nvment.rc` compiles with `windres` (`-DNVMENT_W9X` for `NVMEW9X.MPD`).
 
 ### Build Options
 
@@ -218,56 +279,40 @@ Compile every `.c` file in `src\` with `-ffreestanding -fno-builtin`, `-mrtd` on
 
 #### Device Manager page (2000/XP/x64)
 
-`tools\mkpp.sh` builds `nvmentpp.dll` (and the pages of the sibling drivers) from `tools\portpage.c` with MinGW-w64, x86 into `pp\i386` and x64 into `pp\amd64`. The DLL uses no C runtime: it imports only `kernel32`, `user32`, `advapi32`, `setupapi` and `comctl32` functions that Windows 2000 has.
+`tools\mkpp.sh` builds `nvmewpp.dll` (and the pages of the sibling drivers) from `tools\portpage.c` with MinGW-w64, x86 into `pp\i386` and x64 into `pp\amd64`. The DLL uses no C runtime: it imports only `kernel32`, `user32`, `advapi32`, `setupapi` and `comctl32` functions that Windows 2000 has.
 
 `tools\mkcfg.sh` builds the port programs (`ahcicfg.exe`, `identcfg.exe`, `nvmecfg.exe`, `mmccfg.exe`) from the same `tools\portpage.c` with `PP_EXE`: x86, no C runtime, only `kernel32`, `user32` and `advapi32` functions that Windows NT 3.1 and 95 have (see [Port program](#port-program-nt-3140-9xme)).
 
 ## Installation
 
+### Upgrading from NVMENT
+
+Use the 3.4 release media in `releases/rdc-nvmewin-3.4`.
+
+The new NT service, `nvmewin`, installs alongside the old `NVMENT` service. On a system that boots from NVMe, install RDC NVMe driver for Windows first. Copy any custom settings from the old service's `Parameters` key to `HKLM\SYSTEM\CurrentControlSet\Services\nvmewin\Parameters` before rebooting. Reboot and verify that the boot controller uses `nvmewin`. Then remove the old `NVMENT` service key at `HKLM\SYSTEM\CurrentControlSet\Services\NVMENT`, `%SystemRoot%\System32\drivers\nvment.sys`, and `%SystemRoot%\System32\nvmentpp.dll` if present. The setup files leave removal to you.
+
+On Windows 9x/Me, finish installing the new driver and verify that `NVMEW9X.MPD` and `NVMEWVSD.VXD` are in `WINDOWS\SYSTEM\IOSUBSYS`. Then delete `NVMENT9X.MPD` and `NVMENTVS.VXD` from that folder before the first reboot so that IOS starts with just the new files. If Windows has either old file open, remove it in DOS mode after shutting down Windows, before starting Windows again.
+
 ### Installation Media
 
-Prebuilt binaries and install files are in `bin\`:
+[The 3.3 archive](releases/rdc-nvmewin-3.3/) contains the original shipped installers and binaries.
+The 3.4 directory contains the binaries, setup files and floppy tag files for this release. [See the 3.4 file list.](releases/rdc-nvmewin-3.4/README.txt)
 
-```
-bin\
-├── 9X\                    (Windows 95 / 98 / Me)
-│   ├── nvment9x.inf
-│   └── nvment9x.mpd
-├── NT\                    (NT 3.1 / 3.50 / 3.51 / 4.0)
-│   ├── nvment.sys
-│   ├── oemsetup.inf
-│   └── floppy\            (driver disk)
-│       ├── disk1          (tag file)
-│       ├── oemsetup.inf
-│       ├── txtsetup.oem
-│       └── nvment.sys
-└── 2KXP\                  (Windows 2000 / XP / Server 2003, x86 and x64)
-    ├── nvment.inf         (one INF for x86, x64 and Alpha; Have Disk)
-    ├── nvment.sys         (x86, for a flat copy)
-    ├── i386\nvment.sys
-    ├── amd64\nvment.sys
-    ├── floppy_i386\       (F6 disk, 2000/XP/2003 x86: disk1, txtsetup.oem, flat nvment.inf, nvment.sys)
-    └── floppy_amd64\      (F6 disk, XP x64/2003 x64: the same for amd64)
-tools\
-├── trimnt.exe
-└── trimnt.c
-```
-
-The F6 disks carry a flat copy of `nvment.inf` (no `i386\`/`amd64\` subdirectories): text-mode setup copies the driver and the INF flat into `%SystemRoot%\OemDir`, and GUI-mode setup installs the controller again from there — with the subdirectories it would ask for the file ("Files Needed").
+The F6 disks carry a flat copy of `nvmewin.inf` (no `i386\`/`amd64\` subdirectories): text-mode setup copies the driver and the INF flat into `%SystemRoot%\OemDir`, and GUI-mode setup installs the controller again from there — with the subdirectories it would ask for the file ("Files Needed").
 
 Every INF matches the NVMe class code `PCI\CC_010802`, so any NVMe controller is offered.
 
-Every `bin\2KXP` folder also holds `nvmentpp.dll`, the [Device Manager page](#device-manager-page): the x86 build in `2KXP\`, `i386\` and `floppy_i386\`, the x64 build in `amd64\` and `floppy_amd64\`. `nvment.inf` copies it into `System32` and registers it (`EnumPropPages32`); `txtsetup.oem` lists it as a `dll` so that it is on the F6 disk's way into `OemDir` as well. Without it the driver works as before, only the tab is missing.
+The 3.4 2000/XP media also include `nvmewpp.dll`, the [Device Manager page](#device-manager-page): the x86 build in `2KXP\`, `i386\` and `floppy_i386\`, the x64 build in `amd64\` and `floppy_amd64\`. `nvmewin.inf` copies it into `System32` and registers it (`EnumPropPages32`); `txtsetup.oem` lists it as a `dll` so that it is on the F6 disk's way into `OemDir` as well. Without it the driver works as before, only the tab is missing.
 
 ### Installing
 
 #### Windows 95 / 98 / Me
 
-Windows 9x/Me setup itself runs through the BIOS (INT 13h), so there is no F6-style driver step — install nvment9x once Windows is up. Copy `bin\9X\nvment9x.inf` and `nvment9x.mpd` to a folder on the hard disk (for example `C:\NVMENT`), then:
+Windows 9x/Me setup itself runs through the BIOS (INT 13h), so there is no F6-style driver step — install the driver once Windows is up. Copy `releases\rdc-nvmewin-3.4\9X\nvmew9x.inf`, `NVMEW9X.MPD` and `NVMEWVSD.VXD` to a folder on the hard disk (for example `C:\NVMEWIN`), then:
 
 1. Let the **New Hardware Found** wizard pick up the controller, or open **Device Manager**, where it is listed as an unknown **PCI Mass Storage Controller** (or under **Other devices**).
 2. Choose **Driver from disk** (wizard) or **Properties → Driver → Update Driver** (Windows 98/Me; Windows 95: **Change Driver → Have Disk**) and point it at the folder.
-3. Select **nvment9x NVMe Storage Controller** and reboot. `nvment9x.mpd` is copied to `WINDOWS\SYSTEM\IOSUBSYS`.
+3. Select **NVMe Storage Controller (RDC)** and reboot. `NVMEW9X.MPD` and `NVMEWVSD.VXD` are copied to `WINDOWS\SYSTEM\IOSUBSYS`; IOS loads the layer from there at every start (see [Large requests on Windows 98 SE, Me and 95](#large-requests-on-windows-98-se-me-and-95)).
 
 If the protected-mode driver fails to load, Windows 9x falls back to MS-DOS compatibility mode for the affected disks (check **Device Manager → Performance** and `BOOTLOG.TXT`).
 
@@ -275,45 +320,63 @@ If the protected-mode driver fails to load, Windows 9x falls back to MS-DOS comp
 
 #### GUI-mode setup (Windows 2000/XP/XP x64/Server 2003)
 
-In Device Manager (or the Found New Hardware / Add Hardware wizard) choose **Have Disk**, point it at `bin\2KXP` and select **NVMENT NVMe Storage Controller**. The same INF serves x86 (`i386\nvment.sys`), x64 (`amd64\nvment.sys`) and Alpha. The driver installs as service `NVMENT`, group `SCSI Miniport`, boot start.
+In Device Manager (or the Found New Hardware / Add Hardware wizard) choose **Have Disk**, point it at `releases\rdc-nvmewin-3.4\2KXP` and select **NVMe Storage Controller (RDC)** on both x86 and x64. The same INF serves x86 (`i386\nvmewin.sys`) and x64 (`amd64\nvmewin.sys`). It also supports a separately built Alpha driver. The driver installs as service `nvmewin`, group `SCSI Miniport`, boot start.
 
 #### Text-mode (F6) setup — Windows 2000/XP/XP x64/Server 2003
 
-Copy the contents of `bin\2KXP\floppy_i386\` (x86) or `bin\2KXP\floppy_amd64\` (x64) onto a floppy disk (or a virtual floppy image), press **F6** at the start of text-mode setup and select the NVMENT controller. Setup then lists the namespaces as disks, partitions, formats and installs onto them; GUI-mode setup installs the controller again from the flat INF in `OemDir`.
+Copy the contents of `releases\rdc-nvmewin-3.4\2KXP\floppy_i386\` (x86) or `releases\rdc-nvmewin-3.4\2KXP\floppy_amd64\` (x64) onto a floppy disk (or a virtual floppy image), press **F6** at the start of text-mode setup and select **NVMe Storage Controller (RDC)**. Setup then lists the namespaces as disks, partitions, formats and installs onto them; GUI-mode setup installs the controller again from the flat INF in `OemDir`.
 
 Text-mode setup starts the driver with a bare service key — the `[Config]` values of `txtsetup.oem` only reach the installed system — and the XP x64 / Server 2003 x64 ScsiPort fails to start the controller without `Parameters\PnpInterface\5`. `DriverEntry` therefore creates that value itself when the `PnpInterface` key is missing.
 
+##### Troubleshooting legacy BIOS boot on XP and XP x64
+
+- **STOP 0x0000007B in text-mode Setup with an NVMe boot module enabled.** Check the BIOS hard-disk order (sometimes called BBS priorities) as well as the order used to boot the installer. A legacy NVMe boot module can change the BIOS disk numbers a USB or hard-disk installer uses. Try booting from a CD with the same SATA controller mode, or put the installer disk first and check any drive mapping in the USB boot menu. Run the same test with and without the NVMe F6 driver. Load the correct text-mode driver for the SATA controller in both tests if the source uses AHCI. With stock XP media and no NVMe F6 driver, Setup's disk list will omit the NVMe disk.
+- **NTLDR reports a disk hardware configuration problem after the first restart.** For a `multi(0)disk(0)rdisk(N)partition(P)` entry, NTLDR reads the Windows partition through the BIOS's INT 13h services before the Windows storage driver starts. `rdisk(0)` is BIOS drive `0x80`, and `partition(1)` is the first partition. Check the hard-disk order with the installer media removed and verify both the default and operating system paths in `boot.ini` on the partition carrying NTLDR. A BIOS menu entry, including one labeled `PATA:`, can appear without working legacy INT 13h access to the NVMe disk. If the BIOS cannot read the NVMe disk, boot and run XP from a BIOS-accessible SATA disk and use NVMe for data.
+
+For a report, include the driver version, whether F6 was used, the exact Setup source and boot method, the BIOS version and hard-disk order before and after reboot, and the contents of `boot.ini` if Setup wrote it. For a blue screen, include the stage and the full STOP line.
+
 #### Windows Vista / 7 and later
 
-The 2000/XP files in `bin\2KXP` also run on Windows Vista and Windows 7 (ScsiPort is still part of them); tested on Windows Vista SP2 x86 and Windows 7 SP1 x86. Windows 8, 8.1, 10 and 11 were not tested.
+Windows Vista SP2 x86 and Windows 7 SP1 x86 include ScsiPort. The previous 3.4 SYS (013b297) passed the emulated Thunderbolt data-disk tests on both systems, including a held-write removal test on Windows 7. TESTS.TXT records all 15 release reruns on 64a5d6e as passed on the shipping files. The historical 3.3 section also covers boot, hibernation and crash-dump testing. See [TESTS.TXT](TESTS.TXT).
 
-- **x86:** Device Manager → the controller → **Update Driver Software** → **Browse my computer** → **Let me pick** → **Have Disk**, `bin\2KXP\nvment.inf`, and confirm *Install this driver software anyway*. For a controller without a driver, `pnputil -i -a nvment.inf` from an administrator prompt installs it as well on Windows 7 (not on Vista, whose pnputil leaves such a device alone: use Device Manager there). Windows' own signed driver (stornvme (8.1 and later; Windows 7 with update KB2990941)) is preferred by Windows, so the driver has to be picked explicitly.
-- **x64:** 64-bit Vista and later load only signed kernel drivers. The `amd64` driver carries a test signature (SHA-1, certificate `bin\2KXP\ages2001test.cer`); turn test mode on with `bcdedit /set testsigning on` from an administrator prompt and restart, then install as on x86. Without test mode Windows refuses to load it.
+- **x86:** Device Manager → the controller → **Update Driver Software** → **Browse my computer** → **Let me pick** → **Have Disk**, `releases\rdc-nvmewin-3.4\2KXP\nvmewin.inf`, and confirm *Install this driver software anyway*. For a controller without a driver, `pnputil -i -a nvmewin.inf` from an administrator prompt installs it as well on Windows 7 (not on Vista, whose pnputil leaves such a device alone: use Device Manager there). Windows' own signed driver (stornvme (8.1 and later; Windows 7 with update KB2990941)) is preferred by Windows, so the driver has to be picked explicitly.
+- **x64:** The 3.4 x64 driver is test-signed with the RDC nvmewin certificate. Windows XP x64 and Server 2003 x64 load the driver as before.
+  Windows Vista and later x64 require Test Mode and the bundled certificate.
+  Open an administrator Command Prompt in the release's `2KXP` directory and run the following commands.
+
+  ```cmd
+  certutil -addstore Root rdc-nvmewin-sha1-test-20000101-to-20391231.cer
+  certutil -addstore TrustedPublisher rdc-nvmewin-sha1-test-20000101-to-20391231.cer
+  bcdedit /set testsigning on
+  ```
+
+  Restart Windows.
+
 - Windows Vista and later take a disk offline whose MBR disk signature equals that of another disk (for example two copies of one image); `diskpart`'s `online disk` brings it back. That is not the driver.
 
 #### Windows NT 3.1 / 3.50 / 3.51 / NT 4.0
 
-- **Installed system**: NT 3.x: *Windows NT Setup* → *Options* → *Add/Remove SCSI Adapters* → *Add* → *Other (requires disk)*. NT 4.0: *Control Panel* → *SCSI Adapters* → *Drivers* → *Add* → *Have Disk*. Give `bin\NT\floppy`.
-- **Text-mode setup** (system disk on NVMe): press **S** at the mass storage screen (F6 on NT 4.0) and give the driver disk `bin\NT\floppy`.
+- **Installed system**: NT 3.x: *Windows NT Setup* → *Options* → *Add/Remove SCSI Adapters* → *Add* → *Other (requires disk)*. NT 4.0: *Control Panel* → *SCSI Adapters* → *Drivers* → *Add* → *Have Disk*. Give `releases\rdc-nvmewin-3.4\NT\floppy`.
+- **Text-mode setup** (system disk on NVMe): press **S** at the mass storage screen (F6 on NT 4.0) and give the driver disk `releases\rdc-nvmewin-3.4\NT\floppy`. Select **NVMe Storage Controller (RDC)**.
 
 The miniport is installed as a boot driver (`Start = 0`). `oemsetup.inf` also sets the disk class driver (`scsidisk` on NT 3.x, `disk` on NT 4.0) to start at boot: a class driver that starts at boot while the miniport starts later does not claim the disks, and the NVMe disks would not show up at all.
 
-NT 3.1 resolves the boot.ini `multi()` path by disk order. If the system disk is on another controller (IDE, AHCI), that controller's miniport has to load before NVMENT, otherwise the NVMe disks come first and the boot stops with STOP 0x6B. `oemsetup.inf` therefore sets no `Tag`; `txtsetup.oem`, used for a system disk on NVMe, sets `Tag = 33`.
+NT 3.1 resolves the boot.ini `multi()` path by disk order. If the system disk is on another controller (IDE, AHCI), that controller's miniport has to load before the NVMe miniport, otherwise the NVMe disks come first and the boot stops with STOP 0x6B. `oemsetup.inf` therefore sets no `Tag`; `txtsetup.oem`, used for a system disk on NVMe, sets `Tag = 33`.
 
 ## Configuration
 
-Registry values set at install time on the NT family (`nvment.inf`, `txtsetup.oem`, `oemsetup.inf`):
+Registry values set at install time on the NT family (`nvmewin.inf`, `txtsetup.oem`, `oemsetup.inf`):
 
 - **Type / Start / ErrorControl** – `1` (kernel driver) / `0` (boot start) / `1` (normal); **Group** – `SCSI Miniport`
 - **Tag** – `33` when installed through `txtsetup.oem` (system disk on NVMe); none through `oemsetup.inf` (see above)
 - **`Parameters\Device`** – `MaximumSGList` (255; 512 on NT 3.1–4.0) and `NumberOfRequests` (32)
 - **2000/XP/x64 only** – `Parameters\PnpInterface\5 = 1` (PnP on the PCI bus); created by the driver when missing
 
-On Windows 9x/Me, `nvment9x.inf` registers the controller with `DevLoader = *IOS` and `PortDriver = nvment9x.mpd` (plus `DontLoadIfConflict = Y`).
+On Windows 9x/Me, `nvmew9x.inf` registers the controller with `DevLoader = *IOS` and `PortDriver = NVMEW9X.MPD` (plus `DontLoadIfConflict = Y`).
 
 ### Driver parameters
 
-On the NT family the driver reads the ScsiPort argument string: the `REG_SZ` value `DriverParameters` (or `DriverParameter`) under `HKLM\SYSTEM\CurrentControlSet\Services\NVMENT\Parameters\Device` (create the keys if they are missing; reboot to apply). On Windows 95/98/Me `SCSIPORT.PDR` passes the string value `AdapterSettings` of the controller's driver key (`HKLM\System\CurrentControlSet\Services\Class\SCSIAdapter\000n`, the one whose `PortDriver` is `nvment9x.mpd`), for example `"AdapterSettings"="HOTPLUG=1"`.
+On the NT family the driver reads the ScsiPort argument string: the `REG_SZ` value `DriverParameters` (or `DriverParameter`) under `HKLM\SYSTEM\CurrentControlSet\Services\nvmewin\Parameters\Device` (create the keys if they are missing; reboot to apply). On Windows 95/98/Me `SCSIPORT.PDR` passes the string value `AdapterSettings` of the controller's driver key (`HKLM\System\CurrentControlSet\Services\Class\SCSIAdapter\000n`, the one whose `PortDriver` is `NVMEW9X.MPD`), for example `"AdapterSettings"="HOTPLUG=1"`.
 
 | Value | Effect |
 |---|---|
@@ -326,7 +389,8 @@ On the NT family the driver reads the ScsiPort argument string: the `REG_SZ` val
 | `OFF=list` | Namespaces the driver leaves out, by NSID, separated by commas: `OFF=3,4` hides namespaces 3 and 4 of every controller; a PCI location `bus.device.function:` in front (decimal, as Device Manager shows it) limits an item to one controller: `OFF=2.0.0:5`. At most 16 items. The remaining namespaces move up: the LUN numbering counts only the namespaces that are presented |
 | `RC16=1` / `RC16=0` | READ CAPACITY(10) reports `FFFFFFFFh` for a namespace of 2 TB or more (`RC16=1`, for a class driver or filter that then reads READ CAPACITY(16)), or `FFFFFFFEh` (`RC16=0`); the default depends on the Windows version, see [Namespaces of 2 TB and more](#namespaces-of-2-tb-and-more) |
 | `4K=1` | A namespace of 2 TB or more with 512-byte namespace blocks is shown with 4096-byte blocks (eight namespace blocks each), so the systems that address 32-bit block numbers (NT 3.1–4.0, 9x, 2000, XP x86) reach up to 16 TB of it instead of the first 2 TB. For data namespaces partitioned after the switch; see [Namespaces of 2 TB and more](#namespaces-of-2-tb-and-more) |
-| `HOTPLUG=0` / `HOTPLUG=1` | By default on NT 3.1 to XP x64 a controller that went away fails its requests at once; `HOTPLUG=0` turns that off. `HOTPLUG=1` also lets namespaces attached to or detached from the controller at run time come and go (and on 95/98/Me turns the controller check on). See [Hot plug](#hot-plug) |
+| `HOTPLUG=0` / `HOTPLUG=1` / `HOTPLUG=2` | Disable hold/replay and asynchronous events, add namespace polling, or add serialization and write-to-media I/O to namespace polling, respectively. See [Hot plug](#hot-plug). |
+| `FUA=1` | Use Force Unit Access for ordinary writes on controllers with a volatile write cache. Preserves the selected queuing policy. |
 | `QUEUES=n` | I/O queue pairs, 1–4 (default 4 on the NT family, 1 on 9x; 1 in the dump stack). The controller may grant fewer (Set Features Number of Queues) |
 | `ADMIN=1` | Destructive and controller-wide admin commands through the `NvmeMini` pass-through: Format NVM, Sanitize, Namespace Management and Attachment, Firmware Download and Commit, Security Send/Receive, and Set Features beyond the harmless ones. Off by default; see [Administration](#administration) |
 
@@ -334,19 +398,19 @@ Several values are separated by spaces. The crash dump / hibernation instance is
 
 ### Device Manager page
 
-On Windows 2000, XP and Server 2003 (x86 and x64) the controller's properties in Device Manager have a **Namespaces** tab (`nvmentpp.dll`):
+On Windows 2000, XP and Server 2003 (x86 and x64) the controller's properties in Device Manager have a **Namespaces** tab (`nvmewpp.dll`):
 
 - The list shows the active namespaces of the controller by NSID (Identify CNS 02h through the `NvmeMini` pass-through; NSID 1 to NN on NVMe 1.0), each with its size and block size.
-- Clearing a check box turns that namespace off: the page writes an `OFF=` item with the controller's PCI location (`bus.device.function:item`) into `DriverParameters`; checking it again removes the item. An `OFF=` item without a location (for every controller) that this controller should no longer follow is replaced by items for each of the other NVMENT controllers, so they keep it. A namespace left out keeps its NSID; the presented ones move up, so the LUNs behind it change.
+- Clearing a check box turns that namespace off: the page writes an `OFF=` item with the controller's PCI location (`bus.device.function:item`) into `DriverParameters`; checking it again removes the item. An `OFF=` item without a location (for every controller) that this controller should no longer follow is replaced by items for each of the other controllers using this driver, so they keep it. A namespace left out keeps its NSID; the presented ones move up, so the LUNs behind it change.
 - The box under the list shows the whole `DriverParameters` string, for all controllers; it can be edited directly (other values, items the list does not show), and the check boxes follow it.
 - **OK** or **Apply** stores the string. Device Manager then restarts the controller, which takes effect at once for a controller without the system disk, page file or hibernation file, or asks for a restart of the computer.
 - Writing the value needs administrator rights (it is under `HKLM`).
 
 ### Port program (NT 3.1–4.0, 9x/Me)
 
-NT 3.1–4.0 have no Device Manager, and the Device Manager of Windows 95/98/Me takes no such page. There `nvmecfg.exe` (in `bin\NT` and `bin\9X`, built from the same `tools\portpage.c`) shows the same list in a window of its own; it also runs on 2000/XP:
+NT 3.1–4.0 have no Device Manager, and the Device Manager of Windows 95/98/Me takes no such page. There `nvmecfg.exe` (in `releases\rdc-nvmewin-3.4\NT` and `releases\rdc-nvmewin-3.4\9X`, built from the same `tools\portpage.c`) shows the same list in a window of its own; it also runs on 2000/XP:
 
-- **Controller** lists the NVMENT controllers. On NT 3.1–4.0 they are found through ScsiPort (`HKLM\HARDWARE\DEVICEMAP\Scsi`, `\\.\ScsiN:`), with the namespaces and their devices as the controller reports them and its PCI location from the GET_LOCATION IOCTL; the string is `DriverParameters`, as above. On 9x/Me they are the driver keys whose `PortDriver` is the miniport; each controller has its own `AdapterSettings` string, and since 9x offers no way to ask the miniport, the usual namespaces are listed without devices (other items can be typed into the box).
+- **Controller** lists the controllers using this driver. On NT 3.1–4.0 they are found through ScsiPort (`HKLM\HARDWARE\DEVICEMAP\Scsi`, `\\.\ScsiN:`), with the namespaces and their devices as the controller reports them and its PCI location from the GET_LOCATION IOCTL; the string is `DriverParameters`, as above. On 9x/Me they are the driver keys whose `PortDriver` is the miniport; each controller has its own `AdapterSettings` string, and since 9x offers no way to ask the miniport, the usual namespaces are listed without devices (other items can be typed into the box).
 - Select a line and press **Turn on / off** (or double-click it); `[X]` is on. The box below shows the whole string and can be edited directly.
 - **Store** writes the string; it takes effect when Windows is started the next time. Writing needs administrator rights on NT.
 - `nvmecfg.exe /t <n> <file> [items]` writes controller n's list to a file and, with items (`OFF=` bodies separated by commas, `-` for none), stores the string with exactly those turned off (for scripted tests).
@@ -365,7 +429,7 @@ NT 3.1–4.0 have no Device Manager, and the Device Manager of Windows 95/98/Me 
 
 ## Debugging
 
-A debug build (`NVMENT_DBG`) writes its messages through `ScsiDebugPrint()`, prefixed `NVMENT:` — to the kernel debugger (WinDbg, i386kd) on the NT family and to the debug terminal on Windows 9x (`set DEBUG=1` builds). Useful kernel debugger commands:
+A debug build (`NVMENT_DBG`) writes its messages through `ScsiDebugPrint()`, prefixed `RDC NVMe driver for Windows:` — to the kernel debugger (WinDbg, i386kd) on the NT family and to the debug terminal on Windows 9x (`set DEBUG=1` builds). Useful kernel debugger commands:
 
 ```
 !scsiport.miniport <DeviceExtension>
@@ -382,15 +446,32 @@ A debug build (`NVMENT_DBG`) writes its messages through `ScsiDebugPrint()`, pre
 
 ### Hot plug
 
-The driver's timer (the one the interrupt watchdog uses) runs once a second. Both parts below are on by default on NT 3.1 to XP x64 (`HOTPLUG=0` turns them off; on 95/98/Me only with `HOTPLUG=1`):
+The driver's interrupt watchdog also checks the controller link. This can recover from short controller dropouts, including behind Thunderbolt and USB4, while the adapter instance remains loaded.
 
-- Every check reads `CSTS`, one register read and no command. A controller whose registers read all ones is gone (pulled, or powered off underneath the driver): what it had in flight is returned at once with `SRB_STATUS_SELECTION_TIMEOUT` instead of running into ScsiPort's timeout, and the controller is set up again on the next request if it answers again.
-- Asynchronous events: the driver keeps an Asynchronous Event Request outstanding, with SMART / health critical warnings, Namespace Attribute Notices and Firmware Activation Notices enabled where the controller has them (`OAES`). When the controller reports an event, the timer reads its log page (which clears it) and asks for the next one. A namespace change (attached, detached, created, deleted) makes the driver read the active namespace list once; nothing is read while nothing happens.
-- Only with `HOTPLUG=1`, for controllers without Namespace Attribute Notices: every second check reads the active namespace list (Identify CNS 02h, NVMe 1.1 and later), an admin command that waits at most 100 ms (if the controller does not answer in time, the list is not read again until the next boot). A namespace that left keeps its LUN without a namespace: its requests fail and REPORT LUNS no longer lists it. The same namespace back (same NSID and size) gets its old LUN again; any other new namespace gets the next free LUN, never a LUN another namespace had, since all namespaces of a controller show the same INQUIRY data. `OFF=` applies to new namespaces too. Windows 2000 did not find a new LUN behind the gap a namespace left, so a different namespace attached after another one went away may only appear after the next boot.
+| Level | I/O policy |
+|---|---|
+| Default | Normal queuing, including tagged requests where supported, and write caching. The controller check and asynchronous events are enabled. |
+| `HOTPLUG=0` | Normal queuing and write caching. Controller-drop hold/replay and asynchronous events are disabled. A detected drop with outstanding requests can still trigger timer-driven retirement and re-setup. |
+| `HOTPLUG=1` | Default I/O policy with a namespace poll every second controller check while the queues are idle. |
+| `HOTPLUG=2` | Namespace polling as in `HOTPLUG=1`. One request at a time. Ordinary writes use Force Unit Access when a volatile write cache is present. |
+
+- **Short link drops.** The driver allows a nominal three seconds from first detection for replay, measured using requested ScsiPort timer intervals and setup stalls. Actual elapsed time depends on the port timer. Idle detection can take up to a second. Recovery samples readiness without stalling. Setup starts with a 2 ms stall budget, increasing to 10 ms on ticks that resume a pending admin command. A recovery admin command that is still pending after 500 ms of nominal recovery time causes setup to restart after a confirmed controller disable. During setup, the timer samples readiness and resumes pending admin commands and namespace enumeration on the existing queues. At expiry, a verified and ready adapter returns older requests with bus-reset status so the port or class driver can retry. If setup still fails, recovery takes the adapter offline. Offline setup retries back off from 1 to 32 seconds between attempts. For a matching PCI function, recovery restores cleared BAR0/BAR1 and Memory Space Enable before accessing the mapped registers. It restores Bus Master Enable after confirming controller disable. On Windows 9x, recovery uses verified PCI configuration ports or the VMD configuration window. Without recovery PCI access, it uses the mapped controller registers and relies on the PCI bus driver for BARs, memory decode, bus mastering and PCI INTx enablement. It still unmasks controller interrupts in interrupt mode. On NT, timer and reset recovery use ScsiPort configuration access at elevated IRQL, whose behavior depends on the legacy port and platform. A ScsiPort restart can also try setup. Successful late recovery accepts new I/O. A confirmed replacement is refused until reload. On 95/98/Me timed recovery rebuilds the Windows queues. BIOS INT 13h compatibility access requires a restart after that recovery.
+- **Replay.** When recovery succeeds within the window, eligible issued reads, ordinary writes and flushes precede requests held during the outage. Interrupt completions can advance the FIFO one request at a time. The timer requests a 1 ms fallback for polling, resource retries, TRIM-pattern checking and 9x dispatch that can copy bounce data. Actual timer granularity depends on ScsiPort. New reads, writes, flushes and verifies can wait in the FIFO. Other requests receive busy status while it is held. Issued verifies, deallocation, pass-through and expired or superseded writes are ineligible for replay. A successful later overlapping write or deallocation can supersede an older write. Successful media-changing admin operations can supersede all older writes. A superseded write that would otherwise fail returns an Illegal Request check condition with sense 05/20/00, or INVALID_REQUEST when autosense is unavailable. The NT 3.51, NT 4.0, Windows 2000 and XP DDK disk paths fail that request without retry or volume invalidation. The 9x IOS response still needs guest validation. A request with too little timeout remaining for admission receives busy status. The normal best-effort ORDERED-tag flush is rebuilt during replay.
+- **Port reset and abort.** A port reset cancels replay and returns every tracked request before acknowledging the reset. Superseded writes get terminal status and other requests get bus-reset status. The synchronous reset can spend up to 50 ms in explicit controller stalls while holding the port lock. Once the old queues are disabled and their requests are retired, the timer can finish setup and hold retried data requests in the meantime. The synchronous reset polls for cache shutdown within the same 50 ms budget. If the controller is still flushing when that budget expires, the miniport refuses the reset until the timer confirms the old queues are disabled. The port's handling of that refusal needs guest validation. The miniport tries to disable the controller first. At recovery expiry the driver takes an unreachable adapter offline. It checks PCI configuration and MMIO twice for absence or clears PCI Bus Master Enable and reads it back. The fence uses configuration space even after a BAR relocation or with memory decode disabled. The fence checks the PCI vendor, device, subsystem, class and revision IDs saved at discovery and requires a match for any valid PCIe Device Serial Number saved then. Discovery without a usable PCIe serial number uses the base configuration IDs. If discovery cannot reread the base IDs, the fence uses the vendor and device IDs already recorded. Recovery also verifies the NVMe controller model, serial number and namespace identity before accepting the drive. Remapped or unresponsive hardware can prevent this check or fence, and posted DMA may already be in flight. The Windows 9x fallback skips the PCI absence check and DMA fence. In that case the miniport still retires the requests at the ownership boundary, and requires a confirmed controller disable before reusing the rings. An abort can remove an unissued request or cancel replay of a request during recovery. An active command on a running controller remains owned until completion or reset, and its abort request reports failure so ScsiPort can reset if needed. FLUSH_QUEUE currently discards the held FIFO for the requested LUN. Issued requests and per-LUN RESET_DEVICE handling need further work.
+- **Cached writes.** The default recovery policy is for link drops that keep the drive powered. Before disabling a responding controller, recovery requests normal shutdown and polls SHST across callbacks for up to 500 ms of requested timer time. This wait can extend past the replay window when the link returns near expiry. Stop/SaveState allow up to one second of explicit SHST stalls and a separate disable budget. A power loss or an unsuccessful cache shutdown can lose acknowledged cached writes. Replay can recover only requests the driver still owns.
+- **Write durability.** `HOTPLUG=2` opts into serialization and FUA for ordinary writes when a volatile cache is present. `FUA=1` enables just FUA and can be combined with the default, `HOTPLUG=1`, or `HOTPLUG=0` to retain tagged queuing. FUA makes successful writes durable on drives that honor it. Pattern-based TRIM mode is unavailable with `HOTPLUG=2` or `FUA=1`. Explicit SCSI UNMAP is still available on supported drives. Serialization and cache bypass can substantially reduce throughput.
+- **Asynchronous events**: the driver keeps an Asynchronous Event Request outstanding, with SMART / health critical warnings, Namespace Attribute Notices and Firmware Activation Notices enabled where the controller has them (`OAES`). When the controller reports an event, the timer asks for its log page (which clears it) without waiting; the completion gives the page back and asks for the next event. A namespace change (attached, detached, created, deleted) makes the driver read the active namespace list once (on 95/98/Me only at `HOTPLUG=1` or `HOTPLUG=2`, where the timer may wait up to 100 ms for that list; at the default level the 9x timer waits for nothing); nothing is read while nothing happens.
+- With `HOTPLUG=1` or `HOTPLUG=2`, every second check can read the active namespace list (Identify CNS 02h, NVMe 1.1 and later). The queues must be idle, so sustained I/O can delay polling. The admin command waits at most 100 ms (if the controller does not answer in time, the list is not read again until the next boot). A namespace that left keeps its LUN without a namespace: its requests fail and REPORT LUNS no longer lists it. The same namespace back (same NSID, size, NGUID and EUI64) gets its old LUN again; any other new namespace gets the next free LUN, never a LUN another namespace had, since all namespaces of a controller show the same INQUIRY data. `OFF=` applies to new namespaces too. Windows 2000 did not find a new LUN behind the gap a namespace left, so a different namespace attached after another one went away may only appear after the next boot.
+
+Recovery requires every previously active namespace to match. A previously detached namespace may stay absent or return to its old slot if its saved identity matches. An unexpected, missing active, or changed namespace prevents setup. A confirmed namespace mismatch keeps the adapter offline until the driver is reloaded.
 
 The namespace list is not polled by default: a controller with Namespace Attribute Notices reports the change itself, and polling is a command every two seconds. A namespace changed by the driver's own pass-through (attach, detach, management, format, sanitize) is read again in any case.
 
-Windows 2000, XP and x64 are told of a namespace change (`BusChangeDetected`) and the disks come and go. Windows NT 3.1–4.0 and 95/98/Me give a miniport no way to report new devices: a namespace that left fails its requests, and a new one is seen at the next boot. Hot plug of the controller itself (PCIe hot plug) needs the system's support for it, which these Windows versions do not have; the driver only makes sure a controller that is gone does not hang the requests.
+**Another drive in its place.** Every re-setup, including after a bus reset or standby, verifies identity before creating I/O queues. The model and previously active namespaces must match. The driver compares NSID, native size and format, protection, NGUID and EUI64, then restores the published LUN positions. Identity covers the exposed namespaces within the driver's LUN limit. A previously present serial must still match and can temporarily be blank during recovery. An originally blank serial requires a matching, nonzero NGUID or EUI64 on every exposed namespace. A matching, nonblank serial and model allow reads, writes and flushes, including replay, when both namespace IDs are zero and geometry matches. The driver verifies the same drive at recovery. A swap that completes between controller checks can escape detection and lies outside that protection. Two devices with the same or cloned serial and model and identical namespace data can be indistinguishable. Setup retries unverified or incompatible endpoints within the recovery window, then takes the adapter offline if verification still fails.
+
+**What the driver is told at a removal.** Windows 95/98/Me removes the device node through Configuration Manager. On Windows 2000, XP and later, Plug and Play removes it through ScsiPort. NT 3.1–4.0 leaves the adapter instance in place. Recovery covers a link interruption while the adapter instance remains loaded.
+
+Windows 2000, XP and x64 are told of a namespace change (`BusChangeDetected`) and the disks come and go. Windows NT 3.1–4.0 and 95/98/Me give a miniport no way to report new devices: a namespace that left fails its requests, and a new one is seen at the next boot. Hot plug of the controller itself requires system PCIe hot-plug support.
 
 ### Administration
 
@@ -435,7 +516,7 @@ SMART tools reach the controller through the "SCSIDISK" signature (`IOCTL_SCSI_M
 
 ### TRIM mode and trimnt
 
-Windows versions before 7 never send TRIM. `TRIM_MODE_ON` gives the driver a 4 KB pattern; while the mode is on, a write whose data is that pattern repeated from its first byte is deallocated (Dataset Management) instead of written. Any length counts: a file system splits a write where the free space is fragmented, and every piece of the 512-byte-periodic pattern still matches. On a disk that cannot deallocate (no Dataset Management in ONCS) the pattern writes are written and counted. `tools\trimnt.exe <drive letter>` finds the disk the volume is on (`IOCTL_SCSI_GET_ADDRESS` through the file system), asks its driver with `TRIM_STATUS` whether that disk takes TRIM (and stops with a message when it does not), switches the mode on with a random pattern (512 random bytes repeated to 4 KB) on that adapter, fills the free space of the volume with files of the pattern in a `TRIMNT.TMP` directory (unbuffered and write-through, so every write reaches the driver), shows the free space before, the amount filled and the amount the driver deallocated, switches the mode off and deletes the files. A full volume (`ERROR_DISK_FULL`, error 112) is the normal end of the fill, not an error. When the disk of the volume cannot be found (a volume set, an older system) the mode goes on on every AHCINT, IDENT, MMCSDNT and NVMENT adapter, as before. Ctrl+C stops it early; the mode is switched off and the files deleted as usual. Other writes are written normally all the time.
+Windows versions before 7 never send TRIM. `TRIM_MODE_ON` gives the driver a 4 KB pattern; while the mode is on, a write whose data is that pattern repeated from its first byte is deallocated (Dataset Management) instead of written. Any length counts: a file system splits a write where the free space is fragmented, and every piece of the 512-byte-periodic pattern still matches. On a disk that cannot deallocate (no Dataset Management in ONCS) the pattern writes are written and counted. `tools\trimnt.exe <drive letter>` finds the disk the volume is on (`IOCTL_SCSI_GET_ADDRESS` through the file system), asks its driver with `TRIM_STATUS` whether that disk takes TRIM (and stops with a message when it does not), switches the mode on with a random pattern (512 random bytes repeated to 4 KB) on that adapter, fills the free space of the volume with files of the pattern in a `TRIMNT.TMP` directory (unbuffered and write-through, so every write reaches the driver), shows the free space before, the amount filled and the amount the driver deallocated, switches the mode off and deletes the files. A full volume (`ERROR_DISK_FULL`, error 112) is the normal end of the fill, not an error. When the disk of the volume cannot be found (a volume set, an older system) the mode goes on on every AHCINT, IDENT, MMCSDNT adapter and every adapter using the RDC NVMe driver for Windows, as before. Ctrl+C stops it early; the mode is switched off and the files deleted as usual. Other writes are written normally all the time.
 
 ### LOG SENSE
 
@@ -463,9 +544,22 @@ A DRAM-less SSD keeps part of its tables in host memory if the host gives it som
 - **One request per device** at a time; the device node's interrupt is used (up to 3.2 only with `IRQ=1`), `IRQ=0` in `AdapterSettings` turns it off.
 - **`HW_INITIALIZATION_DATA` size:** `SCSIPORT.PDR` (4.00.952 and the AMDK6 update's 4.00.1112) fails `ScsiPortInitialize` for a structure larger than 4Ch bytes before any `HwFindAdapter` call ("Init Failure"); the 9X build passes 4Ch.
 
+### Large requests on Windows 98 SE, Me and 95
+
+On Windows 98 SE and Me `SCSIPORT.PDR` asks IOS for physical scatter/gather lists (`DCB_dmd_phys_sgd`). With that demand IOS's criteria routine refuses a request over 512 KB, or of more than 17 physical pieces, and sends it as 63 KB pieces one after another, whatever the miniport allows (up to 2 MB here). In the historical NVMENT 3.3 tests under QEMU on 98 SE, requests of 1 and 2 MB reached the drive as 63 KB commands, and so did requests of 128 KB or more when the buffer was in pieces.
+
+`NVMEWVSD.VXD` is an IOS layer (vendor-supplied driver) above `SCSIPORT.PDR` that removes that demand and builds the physical list itself, so a request up to the miniport's maximum transfer arrives whole. `NVMEWVSD.VXD` should increase transfer speed about 5x, from 200+ MB/s to 1000+ MB/s. With it every request of 128 KB to 2 MB reached the drive as one command, and the data compared equal at buffer offsets 0, 512 and 3,584 bytes (98 SE under QEMU, NVMENT 3.3).
+
+- **Which disks**: only a physical device whose port is `nvmew9x` (the miniport file's base name, whatever its letter case), that asks for physical lists and reports at most 2 MB, and that has no entry of the layer yet. Every other disk (IDE, other ScsiPort miniports, USB storage, logical and removable devices) is left untouched, and so is a copy of the miniport under another file name.
+- **What it changes**: one calldown entry whose demand is the device's without `phys_sgd` (the word and dword alignment demands stay, so IOS still copies a misaligned buffer); for each request with data it puts its own physical list in the request and the original fields back in its callback. It allocates nothing, waits for nothing, and touches no register or registry value; a request it cannot build a list for fails with an error, nothing sent down. Once registered it cannot be unloaded.
+- **Install and remove**: `nvmew9x.inf` copies it with the miniport to `SYSTEM\IOSUBSYS`, from where IOS loads every `.VXD` at start. To remove it, delete `WINDOWS\SYSTEM\IOSUBSYS\NVMEWVSD.VXD` and restart; the 9x class installer runs no removal section of an INF. Without the miniport installed it registers, claims nothing and does nothing.
+- **Windows 95**: its IOS cuts requests the same way; the LE header carries DDK version 0400h, which 95's loader requires (98's 040Ah is refused). In the historical Windows 95 OSR2 beta test under QEMU, the layer claimed the disk and 1 and 2 MB requests arrived whole.
+- **NT family**: no such cut exists there; nothing of the kind applies.
+- **Origin and licence**: the layer is xHCI98's `S98VSD.VXD` (https://github.com/yeokm1/xhci98, 3.6.0.0, `src/vsd`, written for Stor98; its design record 30 has the reasoning). It is under the 3-Clause BSD License like the rest of the tree (`LICENSE`); it is a VxD of its own and no miniport image contains any of it.
+
 ### Windows NT 3.1 specifics
 
-The NT build handles NT 3.1 at run time, so the same `nvment.sys` runs on NT 3.1, 3.50, 3.51 and 4.0:
+The NT build handles NT 3.1 at run time, so the same `nvmewin.sys` runs on NT 3.1, 3.50, 3.51 and 4.0:
 
 - **`HW_INITIALIZATION_DATA`:** NT 3.1's `ScsiPortInitialize` takes only its own 40h-byte structure; the driver retries with that layout on the ISA bus when the NT 3.50–4.0 call fails.
 - **PCI:** NT 3.1's HAL has no PCI configuration access; the driver scans the bus itself through configuration mechanism #1 (ports `CF8h`/`CFCh`).
@@ -480,9 +574,9 @@ Before reporting the controller's interrupt line to ScsiPort, the NT build asks 
 
 - **SMART through the disk:** `disk.sys` sends `SMART_GET_VERSION`, `SMART_RCV_DRIVE_DATA` and `SMART_SEND_DRIVE_COMMAND` (and its own failure prediction) as `IOCTL_SCSI_MINIPORT` to the disk's PDO. The ScsiPort of XP x64 / Server 2003 SP1 x64 (5.2.3790.1830; the XP and Server 2003 x86 ScsiPorts were not examined, the Windows 2000 one passes it on) accepts that IOCTL only on the adapter's device object and answers it on a PDO with `STATUS_INVALID_DEVICE_REQUEST`, so `\\.\PhysicalDriveN` had no SMART there (`\\.\ScsiN:` had). `DriverEntry` installs a front end on `IRP_MJ_DEVICE_CONTROL` (`src\nvmepdo.c`): an `IOCTL_SCSI_MINIPORT` on a PDO (any device object of the driver that is not `FILE_DEVICE_CONTROLLER`) at `PASSIVE_LEVEL` is sent through that PDO as the `SRB_FUNCTION_IO_CONTROL` request ScsiPort builds for the adapter (with an MDL for the buffer), and ScsiPort puts the disk's address into it. The miniport sees the same request on every 2000/XP version.
 - **CrystalDiskInfo:** it takes a disk for NVMe by the text "NVMe" in its model or PnP ID and then reads SMART / health through the `NvmeMini` pass-through on `\\.\ScsiN:` (see [IOCTL interface](#ioctl-interface)). The standard INQUIRY data now carry `NVMe` as the vendor and the first 16 characters of the controller's model as the product (as the NVM Express SCSI translation and Microsoft's `stornvme` do), so the namespace is shown as `NVMe <model>` and CrystalDiskInfo finds it. The front end also passes `IOCTL_ATA_PASS_THROUGH` / `IOCTL_IDE_PASS_THROUGH` on to the miniport as ATA PASS-THROUGH (16), as in AHCINT and IDENT; an NVMe namespace has no ATA command set, so these fail with an error and tools go on to the NVMe path.
-- **PnP adapter:** the PCI bus driver enumerates the controller and ScsiPort starts NVMENT with its BAR and interrupt.
+- **PnP adapter:** the PCI bus driver enumerates the controller and ScsiPort starts the miniport with its BAR and interrupt.
 - **Text-mode setup (F6):** `Parameters\PnpInterface\5` is created by `DriverEntry` when missing (see [Text-mode (F6) setup](#text-mode-f6-setup--windows-2000xpxp-x64server-2003)).
-- **Hibernation and crash dump:** the dump stack instance runs with Fast Polling and a small (16 KB) DMA area; its queues are aligned on the physical address, since the dump stack's DMA buffer does not start on a page boundary. Tested on Windows 2000 and XP x64 (two hibernation cycles each; on Windows 2000 with HMB and APST, which are set up again after each resume). S3/S4 need every device to agree; a VGA adapter without a driver (VgaSave) vetoes them, which has nothing to do with NVMENT; under QEMU, `-vga cirrus` with the in-box Cirrus Logic 5446 driver (Windows 2000) or the in-box *Standard VGA Graphics Adapter* (`display.inf`, `vgapnp.sys`) on the std VGA (XP x64, installed by hand when Windows did not pick it) lets S4 through.
+- **Hibernation and crash dump:** the dump stack instance runs with Fast Polling and a small (16 KB) DMA area; its queues are aligned on the physical address, since the dump stack's DMA buffer does not start on a page boundary. In the historical 2026-11-03 tests on Windows 2000 and XP x64 (two hibernation cycles each; on Windows 2000 with HMB and APST, which were set up again after each resume), both cycles passed. S3/S4 need every device to agree; a VGA adapter without a driver (VgaSave) vetoes them, which has independent of the NVMe miniport; under QEMU, `-vga cirrus` with the in-box Cirrus Logic 5446 driver (Windows 2000) or the in-box *Standard VGA Graphics Adapter* (`display.inf`, `vgapnp.sys`) on the std VGA (XP x64, installed by hand when Windows did not pick it) lets S4 through.
 
 ### Namespaces of 2 TB and more
 
@@ -494,7 +588,7 @@ The choice is made once at load time: the NT and 9x builds always clip; the 2000
 
 - Use it for data namespaces only, and partition and format them after turning it on: partitions made with 512-byte sectors are not found in 4096-byte units, and back. A boot namespace is read by the BIOS in 512-byte sectors and does not work with it.
 - What the file systems make of 4096-byte sectors is as for 4096-byte namespaces (see the logical sector table in the AHCINT README: NT 3.1 NTFS only, Windows 95 not usable).
-- Tested with a 3 TB image on Windows 2000: shown as 3 TB with 4096 bytes per sector, writes and reads at 0, 1 TB, just below and above 2 TB, 2.5 TB and the end of the namespace, each found at its byte offset in the image.
+- Historical 3.2 test with a 3 TB image on Windows 2000: shown as 3 TB with 4096 bytes per sector, writes and reads at 0, 1 TB, just below and above 2 TB, 2.5 TB and the end of the namespace, each found at its byte offset in the image.
 
 ### Intel VMD and RST remapping
 
@@ -504,7 +598,7 @@ On NT 3.1–4.0 every NVMe controller of a VMD becomes an adapter of its own. On
 
 **Intel RST NVMe remapping.** Before VMD, RST in RAID mode could hide up to three NVMe controllers inside the AHCI function: VSCAP (ABAR `A4h`) bit 0 set, the AHCI BAR 512 KB long, `800h` one bit per device, `880h + i * 80h` its class code (`010802`), its registers 16 KB long from 16 KB + i * 16 KB into the BAR (Linux `include/linux/ahci-remap.h`; Linux itself only warns about them). Such a controller has no configuration space of its own: reads give the AHCI function's, writes are dropped, and it runs in Fast Polling. On NT 3.1–4.0 the driver finds them during its PCI scan, while AHCINT keeps the SATA ports of the same function. On 2000/XP/x64 and 9x the AHCI function is one PnP device and belongs to AHCINT; if the driver is given that function instead, it takes the first remapped controller and the SATA ports are not served.
 
-Tested in QEMU with models written for this (an `intel-vmd` device with its own PCI domain, and the remapping registers on an ICH9 AHCI function; see [TESTS.TXT](TESTS.TXT)).
+The historical 3.3 tests used QEMU models written for this (an `intel-vmd` device with its own PCI domain, and the remapping registers on an ICH9 AHCI function; see [TESTS.TXT](TESTS.TXT)).
 
 ### Memory Allocation
 
@@ -525,7 +619,7 @@ Bits 0-7: QueueTag (tagged) or sequence number (non-tagged)
 Admin queue, commands that carry an SRB:
 Bits 15, 8-12, 0-7: as on the I/O queue
 Bit 13: kind (0 GET LOG PAGE for LOG SENSE / SAT / SMART,
-        1 IDENTIFY / GET LOG PAGE from the NVMENT IOCTL)
+        1 IDENTIFY / GET LOG PAGE from the miniport IOCTL)
 Bit 14: always 0
 
 Admin queue, fixed IDs:
@@ -535,9 +629,59 @@ FFFDh / FFFEh: delete I/O CQ / SQ at shutdown
 
 ## Version history
 
+### 3.4 — 2026-11-29
+
+#### New
+
+- **Windows 98 SE and Me:** `NVMEWVSD.VXD` passes requests up to 2 MiB whole.
+- `NVMEWVSD.VXD` should increase transfer speed about 5x, from 200+ MB/s to 1000+ MB/s.
+- **Hot plug:** holds I/O on link loss and replays eligible requests in order if the same powered drive returns within a nominal three seconds.
+- **Windows 98 SE and Me:** held I/O fails within a bounded time if the link stays down. The same drive can resume I/O when it returns.
+- **Drive identity:** checks the controller model and serial and the namespace geometry, format, protection, NGUID and EUI64 before resuming I/O.
+- **Incomplete identification:** leaves the adapter stopped for retry against its saved identity without treating the drive as a replacement.
+- **Confirmed replacement:** a different drive is refused before I/O queues are created.
+- **Re-created namespaces:** a namespace with a new identity gets a new LUN, even if its NSID is reused.
+- **Setup:** shows NVMe Storage Controller (RDC) on every target.
+- **Product name:** renamed to RDC NVMe driver for Windows.
+- **Windows NT family:** the driver and service are now named `nvmewin`.
+- **Windows 9x:** the miniport is now `NVMEW9X.MPD`.
+- **Windows 2000, XP and Server 2003:** the Device Manager property page is now `nvmewpp.dll`.
+- **Write-through:** `FUA=1` enables Force Unit Access for ordinary writes on controllers with a volatile write cache and preserves normal queueing.
+- `HOTPLUG=2` adds serial I/O with Force Unit Access for ordinary writes on controllers with a volatile write cache.
+
+#### Changed
+
+- **x64:** ships with a test signature from the RDC nvmewin certificate. Windows Vista and later x64 require the certificate and Test Mode.
+- **Windows 95, 98 and Me:** hot plug is on by default.
+- **Fast Polling:** the timer also polls for ten seconds after the switch to catch pending admin completions.
+- **Fast Polling:** drains leftover I/O after switching to Fast Polling at every hot-plug level.
+- **PRP lists:** each entry must cover a physically contiguous run, and later entries must start on a page boundary.
+- **Windows 9x:** if a PRP list cannot describe a buffer, the 128 KiB bounce buffer accepts it only if it is verified linear and fits.
+- **Controller reset:** clears the admin queue registers after disabling the controller.
+- **Windows 9x:** the INF (`nvmew9x.inf`) installs `NVMEWVSD.VXD` beside the miniport in `IOSUBSYS`.
+- **VSD license:** NVMENTVS (now NVMEWVSD), its sources and tests use the 3-Clause BSD License.
+- **Version number:** `nvmever.h` supplies the shared miniport and VSD version.
+- `HOTPLUG=1` adds namespace polling while the queues are idle.
+- `HOTPLUG=0` disables hold/replay and asynchronous events.
+- **Cache shutdown:** recovery gives a responding controller a bounded wait to flush its cache before reset.
+- **PCI configuration:** after a link reset, recovery restores cleared BARs and command bits when the saved PCI identity matches. The DMA fence can clear bus mastering through configuration space after a BAR relocation.
+- **Offline recovery:** retries with capped backoff.
+- **Replay:** superseded writes are skipped.
+- **ScsiPort bus reset:** cancels replay and returns tracked requests.
+- **Windows XP and XP x64:** documented legacy BIOS setup and first-boot troubleshooting.
+- **Release media:** packaged the 3.4 setup and F6 floppy files.
+- **3.3 archive:** preserved the shipped media, including the original 9x miniport.
+
+#### Fixed
+
+- **Reset and Fast Polling:** give up on the first all-ones controller read.
+- **Asynchronous events:** the driver reads the event log page without waiting.
+
+Release prepared by Yeo Kheng Meng (@yeokm1) for the Retro Driver Consortium.
+
 ### 3.3 — 2026-11-09
 
-- Windows Vista and 7: the 2000/XP driver installs and runs there (Windows 7 SP1 x86: an NVMe controller, files read through the driver). The amd64 driver carries a test signature for 64-bit Vista and later in test mode (`bin\2KXP\ages2001test.cer`). See [Windows Vista / 7 and later](#windows-vista--7-and-later).
+- Windows Vista and 7: the 2000/XP driver installs and runs there (Windows 7 SP1 x86: an NVMe controller, files read through the driver). The amd64 driver carries a test signature for 64-bit Vista and later in test mode (`releases\rdc-nvmewin-3.3\2KXP\ages2001test.cer`). See [Windows Vista / 7 and later](#windows-vista--7-and-later).
 - Windows 9x: a data buffer that is not dword aligned went into the PRP entries as it was; NVMe requires dword-aligned PRP addresses, so the controller rounded down and the data was shifted (the same `SCSIPORT.PDR` behaviour as AHCINT GitHub issue #4: it ignores the miniport's `AlignmentMask`). Such a request now goes through a 128 KB bounce buffer (32 pages and their PRP list, one request at a time). Tested on Windows 95 with a QEMU NVMe controller that checks every PRP entry: 23 violations before, none after, file data identical.
 - Intel VMD: NVMe controllers behind a VMD, on every target (on 2000/XP/x64 and 9x the first one of each VMD); the domain is kept or laid out by the driver; Fast Polling; the INF files list the VMD IDs. 2000/XP/x64: an adapter started without an interrupt gets a dormant IRQ 13, as ScsiPort starts no PCI adapter without one; Vista and later: the VMD's MSI-X messages left out, the ACPI SCI shared instead (tested on Windows 7 SP1 x86). See [Intel VMD and RST remapping](#intel-vmd-and-rst-remapping).
 - Intel RST remapped NVMe controllers on NT 3.1–4.0.
@@ -554,7 +698,7 @@ FFFDh / FFFEh: delete I/O CQ / SQ at shutdown
 
 - XP x64: SMART through `\\.\PhysicalDriveN` (`disk.sys`), which that ScsiPort refused on the disk's PDO; see [Windows 2000/XP/x64 specifics](#windows-2000xpx64-specifics).
 - `4K=1`: a namespace of 2 TB or more with 512-byte sectors is shown with 4096-byte blocks, so NT 3.1–4.0, 9x, 2000 and XP x86, which address 32-bit block numbers, reach up to 16 TB of it instead of the first 2 TB. Opt-in, for data namespaces partitioned after the switch; see [Namespaces of 2 TB and more](#namespaces-of-2-tb-and-more).
-- Port program `nvmecfg.exe` for Windows NT 3.1–4.0 and 95/98/Me (in `bin\NT` and `bin\9X`; it also runs on 2000/XP): the list and parameter box of the Device Manager page in a window of its own, for the systems that have no such page. On 9x/Me it edits the `AdapterSettings` of the chosen controller. See [Port program](#port-program-nt-3140-9xme).
+- Port program `nvmecfg.exe` for Windows NT 3.1–4.0 and 95/98/Me (in `releases\rdc-nvmewin-3.3\NT` and `releases\rdc-nvmewin-3.3\9X`; it also runs on 2000/XP): the list and parameter box of the Device Manager page in a window of its own, for the systems that have no such page. On 9x/Me it edits the `AdapterSettings` of the chosen controller. See [Port program](#port-program-nt-3140-9xme).
 - `GET_LOCATION` (`1003h`, signature `NVMENT  `) miniport IOCTL: the controller's PCI location, used by the port program on NT 3.1–4.0.
 - A controller whose registers read all ones (pulled, powered off) has its requests returned at once; on by default on NT 3.1 to XP x64, `HOTPLUG=0` turns it off (on 9x only with `HOTPLUG=1`).
 - Asynchronous events: an Asynchronous Event Request is kept outstanding (SMART / health warnings, namespace attribute and firmware activation notices); a namespace attached, detached, created or deleted is picked up when the controller reports it, without polling (Windows 2000/XP/x64 are told with `BusChangeDetected`). On by default with the hot-plug check. `HOTPLUG=1` also polls the namespace list every 2 s for controllers without these notices; a namespace that comes back gets its old LUN. See [Hot plug](#hot-plug).
@@ -582,7 +726,7 @@ FFFDh / FFFEh: delete I/O CQ / SQ at shutdown
 ### 3.0 — 2026-10-12 (NVMENT)
 
 - Renamed nvme2k to NVMENT: `nvment.sys`, service `NVMENT`, `nvment.inf` / `oemsetup.inf` / `nvment9x.inf`; IOCTL signature `NVMENT  ` (the old `NVME2KDB` is still accepted).
-- New source layout shared with AHCINT, IDENT and MMCSDNT: sources in `src\`, build files in `src\2KXP`, `src\NT` and `src\9X`, prebuilt files in `bin\`.
+- New source layout shared with AHCINT, IDENT and MMCSDNT: sources in `src\`, build files in `src\2KXP`, `src\NT` and `src\9X`, prebuilt files grouped by target.
 - Added Windows 95, 98 and Me support (`nvment9x.mpd`).
 - Added LOG SENSE pages for temperature (0Dh), wear (11h) and critical warnings (2Fh, ASC 5Dh).
 - Added autonomous power state transitions (`APST=1`).
@@ -605,24 +749,29 @@ Earlier versions: see the [nvme2k](https://github.com/techomancer/nvme2k) projec
 
 ## Related drivers
 
-NVMENT, AHCINT, IDENT and MMCSDNT are one family: the same ScsiPort miniport design, SCSI translation layer, IOCTL conventions, Fast Polling fallback and TRIM mode, each built from one source tree for every system from Windows 95 and NT 3.1 to XP x64.
+The RDC NVMe driver for Windows, AHCINT, IDENT and MMCSDNT are one family: the same ScsiPort miniport design, SCSI translation layer, IOCTL conventions, Fast Polling fallback and TRIM mode, each built from one source tree for every system from Windows 95 and NT 3.1 to XP x64.
 
 | Driver | Storage |
 |---|---|
 | **AHCINT** | SATA disks and optical drives on AHCI controllers |
 | **IDENT** | PATA disks and optical drives, and SATA controllers in IDE mode |
 | **MMCSDNT** | SD/SDHC/SDXC cards and MMC/eMMC on SD host controllers (SDHCI) |
-| **NVMENT** | NVMe SSDs |
+| **RDC NVMe driver for Windows** | NVMe SSDs |
 
 ## License
 
 This project is licensed under the **3-Clause BSD License**; see the [LICENSE](LICENSE) file. Copyright (c) 2025 Dominik Behr (nvme2k), 2026 ages2001 (NVMENT).
 
+`NVMEWVSD.VXD` and its sources (`src\9X\vsd`, `tests\vsd`), which come from xHCI98, are under the same 3-Clause BSD License as the rest of the tree. Copyright (c) 2026 Retro Driver Consortium. Original author: Yeo Kheng Meng.
+
 **USE AT YOUR OWN RISK.** This driver is experimental and may cause data loss, system instability, or hardware damage. Not recommended for production use.
 
-## Acknowledgments
+## Credits
 
-- **DominBear (Dominik Behr)** for [nvme2k](https://github.com/techomancer/nvme2k), which NVMENT is based on
+Based on NVMENT by Atakan Gesmeli
+
+
+- **DominBear (Dominik Behr)** for [nvme2k](https://github.com/techomancer/nvme2k), the project on which NVMENT was based
 - Ray Hinchliffe for build contributions and extensive testing of nvme2k
 - SweetLow for taking it even further into the realm of insanity aka win9x ([nvme9x](https://github.com/LordOfMice/Tools))
 - infuscomus for porting the sibling drivers to x64

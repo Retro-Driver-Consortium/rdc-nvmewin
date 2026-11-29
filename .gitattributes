@@ -1,4 +1,4 @@
-# Line endings for NVMENT
+# Line endings for the RDC NVMe driver for Windows
 #
 # Text is stored with LF inside the repository and always checked out with
 # CRLF, on every host (Linux included) and in GitHub "Download ZIP"
@@ -14,7 +14,7 @@
 *.C        text eol=crlf diff=cpp
 *.H        text eol=crlf diff=cpp
 
-# Build files (9X: build.bat, makefile, nvment9x.lnk; NT: build.bat;
+# Build files (9X: build.bat, makefile, nvmew9x.lnk; NT: build.bat;
 # 2KXP: sources, makefile, nvment.rc)
 *.bat      text eol=crlf
 *.BAT      text eol=crlf
@@ -32,7 +32,7 @@ SOURCES    text eol=crlf
 # accept CRLF
 *.sh       text eol=lf
 
-# Install files (bin\)
+# Install files
 *.inf      text eol=crlf
 *.INF      text eol=crlf
 *.oem      text eol=crlf
@@ -49,6 +49,8 @@ LICENSE    text eol=crlf
 *.SYS      binary
 *.mpd      binary
 *.MPD      binary
+*.vxd      binary
+*.VXD      binary
 *.obj      binary
 *.pdb      binary
 *.res      binary
@@ -60,3 +62,9 @@ LICENSE    text eol=crlf
 *.bdl      binary
 *.img      binary
 *.ima      binary
+
+# Preserve the exact bytes of the historical release.
+releases/rdc-nvmewin-3.3/** -text !eol
+
+# Keep the NT floppy tag byte-identical to its 3.3 source.
+releases/rdc-nvmewin-3.4/NT/floppy/disk1 -text !eol

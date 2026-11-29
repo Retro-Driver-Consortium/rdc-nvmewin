@@ -1,0 +1,369 @@
+diff --git a/hw/nvme/ctrl.c b/hw/nvme/ctrl.c
+--- a/hw/nvme/ctrl.c
++++ b/hw/nvme/ctrl.c
+@@ -5769,10 +5769,91 @@
+     return nvme_c2h(n, id, sizeof(id), req);
+ }
+ 
++/* Local test fixture port of the 8.2.2 QEMU_HP_DIR/nvctrl model. */
++/* One instrumented NVMe device per fixture process. */
++
++static QEMUTimer *cxh_admin_timer;
++static bool cxh_admin_ready;
++static int64_t cxh_shst_due;
++static bool cxh_shst_seen;
++static bool cxh_delay_recovery;
++
++static void cxh_resume_admin(void *opaque)
++{
++    NvmeCtrl *n = opaque;
++    cxh_admin_ready = true;
++    if (n->sq[0]) {
++        qemu_bh_schedule(n->sq[0]->bh);
++    }
++}
++
++static bool cxh_wait_reset;
++static bool cxh_check_replay;
++static uint32_t cxh_held_lba;
++static const char *cxh_held_case;
++static unsigned cxh_batch_mask;
++static bool cxh_blank_serial;
++static bool cxh_observed_reset;
++static bool cxh_identified_zero_ids;
++#define CXH_BATCH_FIRST 4096
++#define CXH_BATCH_SIZE 4
++
++static unsigned cxh_batch_bit(NvmeCmd *cmd)
++{
++    uint32_t lba = le32_to_cpu(cmd->cdw10);
++
++    if (cmd->opcode == NVME_CMD_WRITE && !le32_to_cpu(cmd->cdw11) &&
++        lba >= CXH_BATCH_FIRST && lba < CXH_BATCH_FIRST + CXH_BATCH_SIZE * 128 &&
++        (lba - CXH_BATCH_FIRST) % 128 == 0) {
++        return 1U << ((lba - CXH_BATCH_FIRST) / 128);
++    }
++    return 0;
++}
++
++static bool cxh_hp_file(const char *name, bool create)
++{
++    const char *root = getenv("QEMU_HP_DIR");
++    g_autofree char *path = NULL;
++    FILE *marker;
++
++    if (!root) {
++        return false;
++    }
++    path = g_build_filename(root, name, NULL);
++    if (!create) {
++        return g_file_test(path, G_FILE_TEST_EXISTS);
++    }
++    marker = fopen(path, "wb");
++    if (!marker) {
++        return false;
++    }
++    fclose(marker);
++    return true;
++}
++
+ static uint16_t nvme_identify_ctrl(NvmeCtrl *n, NvmeRequest *req)
+ {
+     trace_pci_nvme_identify_ctrl();
+ 
++    if (cxh_hp_file("replacement", false)) {
++        NvmeIdCtrl scratch = n->id_ctrl;
++
++        /* The substituted drive has the same namespace geometry and IDs. */
++        memset(scratch.sn, ' ', sizeof(scratch.sn));
++        memcpy(scratch.sn, "CXH-REPLACEMENT", sizeof("CXH-REPLACEMENT") - 1);
++        fprintf(stderr, "CXH REPLACEMENT SERIAL\n");
++        fflush(stderr);
++        return nvme_c2h(n, (uint8_t *)&scratch, sizeof(scratch), req);
++    }
++    if (cxh_blank_serial) {
++        NvmeIdCtrl transient = n->id_ctrl;
++
++        cxh_blank_serial = false;
++        memset(transient.sn, ' ', sizeof(transient.sn));
++        fprintf(stderr, "CXH BLANK SERIAL\n");
++        fflush(stderr);
++        return nvme_c2h(n, (uint8_t *)&transient, sizeof(transient), req);
++    }
+     return nvme_c2h(n, (uint8_t *)&n->id_ctrl, sizeof(n->id_ctrl), req);
+ }
+ 
+@@ -5828,6 +5909,17 @@
+     }
+ 
+     if (active || ns->csi == NVME_CSI_NVM) {
++        if (getenv("QEMU_HP_DIR")) {
++            NvmeIdNs scratch = ns->id_ns;
++            memset(scratch.nguid, 0, sizeof(scratch.nguid));
++            scratch.eui64 = 0;
++            if (!cxh_identified_zero_ids) {
++                cxh_identified_zero_ids = true;
++                fprintf(stderr, "CXH NAMESPACE NGUID=0 EUI64=0\n");
++                fflush(stderr);
++            }
++            return nvme_c2h(n, (uint8_t *)&scratch, sizeof(scratch), req);
++        }
+         return nvme_c2h(n, (uint8_t *)&ns->id_ns, sizeof(NvmeIdNs), req);
+     }
+ 
+@@ -6010,7 +6102,8 @@
+                 continue;
+             }
+         }
+-        if (ns->params.nsid <= min_nsid) {
++        if (ns->params.nsid <= min_nsid ||
++            (active && ns->params.nsid == 2 && cxh_hp_file("hide-ns2", false))) {
+             continue;
+         }
+         list_ptr[j++] = cpu_to_le32(ns->params.nsid);
+@@ -7706,6 +7799,12 @@
+ 
+ static uint16_t nvme_admin_cmd(NvmeCtrl *n, NvmeRequest *req)
+ {
++    if (cxh_wait_reset && cxh_held_case[0] == 'r' &&
++        req->cmd.opcode == NVME_ADM_CMD_GET_FEATURES &&
++        (le32_to_cpu(req->cmd.cdw10) & 0xff) == NVME_VOLATILE_WRITE_CACHE) {
++        fprintf(stderr, "CXH READONLY GET FEATURES WHILE WRITE HELD\n");
++        fflush(stderr);
++    }
+     trace_pci_nvme_admin_cmd(nvme_cid(req), nvme_sqid(req), req->cmd.opcode,
+                              nvme_adm_opc_str(req->cmd.opcode));
+ 
+@@ -7924,6 +8023,9 @@
+      */
+     assert(bql_locked());
+ 
++    if ((sq->sqid && cxh_wait_reset) || cxh_hp_file("nvctrl", false)) {
++        return;
++    }
+     if (n->dbbuf_enabled) {
+         nvme_update_sq_tail(sq);
+     }
+@@ -7940,6 +8042,75 @@
+             break;
+         }
+ 
++        if (sq->sqid && cxh_batch_bit(&cmd)) {
++            if (cxh_hp_file("arm-batch", false)) return;
++            if (cxh_batch_mask) {
++                unsigned bit = cxh_batch_bit(&cmd);
++                if (cxh_batch_mask & bit) {
++                    fprintf(stderr, "CXH BATCH REPLAY LBA=%u CID=%u FUA=%u\n",
++                            le32_to_cpu(cmd.cdw10), le16_to_cpu(cmd.cid),
++                            !!(le32_to_cpu(cmd.cdw12) & (1U << 30)));
++                    fflush(stderr);
++                    cxh_batch_mask &= ~bit;
++                }
++            }
++        }
++        if (sq->sqid && cmd.opcode == NVME_CMD_WRITE && le32_to_cpu(cmd.cdw11) == 0) {
++            uint32_t lba = le32_to_cpu(cmd.cdw10);
++            int fua = !!(le32_to_cpu(cmd.cdw12) & (1U << 30));
++            const char *test = NULL;
++
++            if (lba == 4096 && cxh_hp_file("arm-short", false)) {
++                test = "s";
++            } else if (lba == 2048 && cxh_hp_file("arm-long", false)) {
++                test = "l";
++            } else if (lba == 2048 && cxh_hp_file("arm-timeout", false)) {
++                test = "t";
++            } else if (lba == 2048 && cxh_hp_file("arm-replacement", false)) {
++                test = "x";
++            } else if (lba == 2048 && cxh_hp_file("arm-permanent", false)) {
++                test = "p";
++            } else if (lba == 2048 && cxh_hp_file("arm-readonly", false)) {
++                test = "r";
++            }
++            if (test && (*test == 'r' || cxh_hp_file(*test == 'x' ? "nvreset" : "nvctrl", true))) {
++                /* Leave the SQ entry unconsumed and suppress old queue work
++                 * even after the host restores MMIO, until CC.EN is cleared. */
++                cxh_wait_reset = true;
++                cxh_held_lba = lba;
++                cxh_held_case = test;
++                fprintf(stderr, "CXH WRITE HELD %s LBA=%u FUA=%d\n", test, lba, fua);
++                fflush(stderr);
++                return;
++            }
++            if (cxh_check_replay && lba == cxh_held_lba) {
++                fprintf(stderr, "CXH WRITE RESUBMITTED %s LBA=%u FUA=%d\n",
++                        cxh_held_case, lba, fua);
++                fflush(stderr);
++                cxh_check_replay = false;
++            }
++        }
++        if (sq->sqid && cmd.opcode == NVME_CMD_WRITE &&
++            cxh_hp_file("replacement", false)) {
++            fprintf(stderr, "CXH REPLACEMENT WRITE\n");
++            fflush(stderr);
++        }
++        if (!sq->sqid && cmd.opcode == NVME_ADM_CMD_IDENTIFY &&
++            cxh_delay_recovery && cxh_hp_file("slow-admin", false)) {
++            if (!cxh_admin_ready) {
++                if (!cxh_admin_timer) {
++                    cxh_admin_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, cxh_resume_admin, n);
++                }
++                if (!timer_pending(cxh_admin_timer)) {
++                    fprintf(stderr, "CXH DELAY IDENTIFY CNS=%u NSID=%u\n",
++                            le32_to_cpu(cmd.cdw10) & 0xff, le32_to_cpu(cmd.nsid));
++                    fflush(stderr);
++                    timer_mod(cxh_admin_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 8);
++                }
++                return;
++            }
++            cxh_admin_ready = false;
++        }
+         atomic = nvme_get_atomic(n, &cmd);
+ 
+         cmd_is_atomic = false;
+@@ -8294,6 +8465,14 @@
+         if (NVME_CC_SHN(data) && !(NVME_CC_SHN(cc))) {
+             trace_pci_nvme_mmio_shutdown_set();
+             nvme_ctrl_shutdown(n);
++            if (cxh_wait_reset && cxh_hp_file("slow-admin", false)) {
++                cxh_shst_due = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 80;
++                cxh_shst_seen = false;
++            }
++            if (cxh_wait_reset) {
++                fprintf(stderr, "CXH NORMAL SHUTDOWN AFTER HOLD %s\n", cxh_held_case);
++                fflush(stderr);
++            }
+             csts &= ~(CSTS_SHST_MASK << CSTS_SHST_SHIFT);
+             csts |= NVME_CSTS_SHST_COMPLETE;
+         } else if (!NVME_CC_SHN(data) && NVME_CC_SHN(cc)) {
+@@ -8310,6 +8489,24 @@
+                 csts = NVME_CSTS_READY;
+             }
+         } else if (!NVME_CC_EN(data) && NVME_CC_EN(cc)) {
++            if (cxh_wait_reset) {
++                cxh_wait_reset = false;
++                cxh_check_replay = !cxh_batch_mask;
++                cxh_blank_serial = cxh_held_case[0] == 's';
++                fprintf(stderr, "CXH RESET AFTER HOLD %s\n", cxh_held_case);
++                fflush(stderr);
++            }
++            if (cxh_hp_file("slow-admin", false)) {
++                fprintf(stderr, "CXH SLOW RESET SHST=%u\n", cxh_shst_seen);
++                fflush(stderr);
++                cxh_delay_recovery = true;
++                cxh_admin_ready = false;
++                if (cxh_admin_timer) {
++                    timer_del(cxh_admin_timer);
++                }
++                cxh_shst_due = 0;
++                cxh_shst_seen = false;
++            }
+             trace_pci_nvme_mmio_stopped();
+             nvme_ctrl_reset(n, NVME_RESET_CONTROLLER);
+ 
+@@ -8477,6 +8674,27 @@
+     NvmeCtrl *n = (NvmeCtrl *)opaque;
+     uint8_t *ptr = (uint8_t *)&n->bar;
+ 
++    if (cxh_hp_file("nvctrl", false)) {
++        return UINT64_MAX;
++    }
++    if (addr == NVME_REG_CSTS && cxh_hp_file("nvreset", false)) {
++        if (!cxh_observed_reset) {
++            cxh_observed_reset = true;
++            fprintf(stderr, "CXH RESET CFS OBSERVED\n");
++            fflush(stderr);
++        }
++        return NVME_CSTS_FAILED | NVME_CSTS_READY;
++    }
++    if (addr == NVME_REG_CSTS && cxh_shst_due) {
++        if (qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) < cxh_shst_due) {
++            return (ldl_le_p(&n->bar.csts) & ~(3U << 2)) | (1U << 2);
++        }
++        if (!cxh_shst_seen) {
++            cxh_shst_seen = true;
++            fprintf(stderr, "CXH SHST COMPLETE OBSERVED\n");
++            fflush(stderr);
++        }
++    }
+     trace_pci_nvme_mmio_read(addr, size);
+ 
+     if (unlikely(addr & (sizeof(uint32_t) - 1))) {
+@@ -8642,6 +8860,29 @@
+ 
+         trace_pci_nvme_mmio_doorbell_sq(sq->sqid, new_tail);
+ 
++        if (sq->sqid && cxh_hp_file("arm-batch", false)) {
++            uint32_t last = new_tail ? new_tail - 1 : sq->size - 1;
++            NvmeCmd cmd;
++            unsigned bit;
++
++            if (!nvme_addr_read(n, sq->dma_addr + (last << NVME_SQES),
++                                &cmd, sizeof(cmd)) && (bit = cxh_batch_bit(&cmd))) {
++                if (!(cxh_batch_mask & bit)) {
++                    fprintf(stderr, "CXH BATCH HELD LBA=%u CID=%u FUA=%u\n",
++                            le32_to_cpu(cmd.cdw10), le16_to_cpu(cmd.cid),
++                            !!(le32_to_cpu(cmd.cdw12) & (1U << 30)));
++                    cxh_batch_mask |= bit;
++                    fflush(stderr);
++                }
++                if (cxh_batch_mask == (1U << CXH_BATCH_SIZE) - 1 &&
++                    cxh_hp_file("nvctrl", true)) {
++                    cxh_wait_reset = true;
++                    cxh_held_case = "s";
++                    fprintf(stderr, "CXH BATCH DROP 4\n");
++                    fflush(stderr);
++                }
++            }
++        }
+         sq->tail = new_tail;
+         if (!qid && n->dbbuf_enabled) {
+             /*
+@@ -8669,6 +8910,12 @@
+ {
+     NvmeCtrl *n = (NvmeCtrl *)opaque;
+ 
++    if (cxh_hp_file("nvctrl", false)) {
++        return;
++    }
++    if (addr == NVME_REG_CC && cxh_hp_file("nvreset", false)) {
++        return;
++    }
+     trace_pci_nvme_mmio_write(addr, data, size);
+ 
+     if (pci_is_vf(PCI_DEVICE(n)) && !nvme_sctrl(n)->scs &&
+@@ -9689,6 +9936,10 @@
+ 
+ static void nvme_exit(PCIDevice *pci_dev)
+ {
++    if (cxh_admin_timer) {
++        timer_free(cxh_admin_timer);
++        cxh_admin_timer = NULL;
++    }
+     NvmeCtrl *n = NVME(pci_dev);
+     NvmeNamespace *ns;
+     int i;
+@@ -9860,6 +10111,11 @@
+         pcie_doe_write_config(&dev->doe_spdm, address, val, len);
+     }
+     pci_default_write_config(dev, address, val, len);
++    if (address <= PCI_COMMAND && address + len > PCI_COMMAND &&
++        cxh_hp_file("nvctrl", false) && !(pci_get_word(dev->config + PCI_COMMAND) & PCI_COMMAND_MASTER)) {
++        fprintf(stderr, "CXH PCI BUS MASTER CLEARED\n");
++        fflush(stderr);
++    }
+     pcie_cap_flr_write_config(dev, address, val, len);
+     nvme_sriov_post_write_config(dev, old_num_vfs);
+ }
+@@ -9867,6 +10123,12 @@
+ static uint32_t nvme_pci_read_config(PCIDevice *dev, uint32_t address, int len)
+ {
+     uint32_t val;
++
++    if (cxh_hp_file("nvctrl", false) && cxh_hp_file("permanent", false)) {
++        fprintf(stderr, "CXH PCI CONFIG ABSENT\n");
++        fflush(stderr);
++        return ~0U;
++    }
+ 
+     if (dev->spdm_port && pcie_find_capability(dev, PCI_EXT_CAP_ID_DOE) &&
+         (dev->spdm_trans == SPDM_SOCKET_TRANSPORT_TYPE_PCI_DOE)) {

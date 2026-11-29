@@ -1,5 +1,5 @@
 /*
- * NVMENT - IRP_MJ_DEVICE_CONTROL front end for Windows 2000/XP
+ * RDC NVMe driver for Windows - IRP_MJ_DEVICE_CONTROL front end for Windows 2000/XP
  *
  * Built into the 2000/XP driver only.
  */
@@ -599,7 +599,7 @@ NvmePnpDispatch(IN PDEVICE_OBJECT Device, IN PIRP Irp)
             if (translated != NULL && NvmeResourceListSize(translated, &c2, &n2) != 0) {
                 PCM_PARTIAL_RESOURCE_DESCRIPTOR dd = NvmeDescriptors(translated);
                 for (k = 0; k < c2; k++) {
-                    ScsiDebugPrint(0, "NVMENT: start resource %u: type %u flags %04X share %u level %u vector %u\n", k,
+                    ScsiDebugPrint(0, "RDC NVMe driver for Windows: start resource %u: type %u flags %04X share %u level %u vector %u\n", k,
                                    dd[k].Type, dd[k].Flags, dd[k].ShareDisposition, dd[k].u.Interrupt.Level,
                                    dd[k].u.Interrupt.Vector);
                 }
@@ -635,7 +635,7 @@ NvmePnpDispatch(IN PDEVICE_OBJECT Device, IN PIRP Irp)
     status = g_NvmeOrigPnp(Device, Irp);
 #ifdef NVMENT_DBG
     if (minor == IRP_MN_START_DEVICE) {
-        ScsiDebugPrint(0, "NVMENT: start status %08X\n", status);
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: start status %08X\n", status);
     }
 #endif
     if (minor == IRP_MN_REMOVE_DEVICE) NvmeFreePnpLists(Device);
