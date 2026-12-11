@@ -26,4 +26,4 @@ SOURCES=..\nvmemain.c \
         ..\nvmeutil.c \
         ..\nvmevmd.c \
         ..\nvmepdo.c  \
-        ..\nvment.rc
+        ..\nvmewin.rc

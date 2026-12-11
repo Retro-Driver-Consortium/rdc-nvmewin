@@ -4,10 +4,10 @@ BUILD_TYPE=block
 !INCLUDE $(DDKROOT)\master.mk
 !endif
 
-# Shared sources live one level up (src\); NVMENT_W9X selects the 9x target
+# Shared sources live one level up (src\); NVMEWIN_W9X selects the 9x target
 INCLUDE =.;..;$(INCLUDE)
 
-DEVICE          = nvmew9x
+DEVICE          = nvmewin
 OBJS            = nvmemain.obj nvmecmd.obj nvmesatl.obj nvmeutil.obj nvmecpl.obj nvmevmd.obj
 
 ######### Definitions for the debug level #########
@@ -27,7 +27,7 @@ DDEBUG =-DDEBLEVEL=0
 ########## Definitions for C compiler #############
 
 CL      = cl
-CFLAGS  = -nologo -Zp4 -Gs -c -DIS_32 -D_X86_ -Zl -Gz -DDBG -DNVMENT_W9X -D_WIN32_WINNT=0x400 $(CFLAGS)
+CFLAGS  = -nologo -Zp4 -Gs -c -DIS_32 -D_X86_ -Zl -Gz -DDBG -DNVMEWIN_W9X -D_WIN32_WINNT=0x400 $(CFLAGS)
 CFLAGS  = $(CFLAGS) $(DDEBUG)
 
 ########## Definitions for linker #############
@@ -54,27 +54,27 @@ $(DEVICE).mpd : $(OBJS) $(DEVICE).res $(DEVICE).lnk $(LIBS) $(STUB)
 
 # Shared sources (after the default target above)
 
-nvmemain.obj: ..\nvmemain.c ..\nvment.h ..\nvme.h
+nvmemain.obj: ..\nvmemain.c ..\nvmewin.h ..\nvme.h
 	set CL=$(CFLAGS)
 	$(CL) -Fonvmemain.obj ..\nvmemain.c
 
-nvmecmd.obj: ..\nvmecmd.c ..\nvment.h ..\nvme.h
+nvmecmd.obj: ..\nvmecmd.c ..\nvmewin.h ..\nvme.h
 	set CL=$(CFLAGS)
 	$(CL) -Fonvmecmd.obj ..\nvmecmd.c
 
-nvmesatl.obj: ..\nvmesatl.c ..\nvment.h ..\nvme.h
+nvmesatl.obj: ..\nvmesatl.c ..\nvmewin.h ..\nvme.h
 	set CL=$(CFLAGS)
 	$(CL) -Fonvmesatl.obj ..\nvmesatl.c
 
-nvmeutil.obj: ..\nvmeutil.c ..\nvment.h ..\nvme.h
+nvmeutil.obj: ..\nvmeutil.c ..\nvmewin.h ..\nvme.h
 	set CL=$(CFLAGS)
 	$(CL) -Fonvmeutil.obj ..\nvmeutil.c
 
-nvmevmd.obj: ..\nvmevmd.c ..\nvment.h ..\vmdcore.h
+nvmevmd.obj: ..\nvmevmd.c ..\nvmewin.h ..\vmdcore.h
 	set CL=$(CFLAGS)
 	$(CL) -Fonvmevmd.obj ..\nvmevmd.c
 
-nvmecpl.obj: ..\nvmecpl.c ..\nvment.h ..\nvme.h
+nvmecpl.obj: ..\nvmecpl.c ..\nvmewin.h ..\nvme.h
 	set CL=$(CFLAGS)
 	$(CL) -Fonvmecpl.obj ..\nvmecpl.c
 
@@ -85,8 +85,8 @@ clean:
 	-@del *.pdb
 	-@del *.sym
 
-$(DEVICE).res: ..\nvment.rc ..\nvmever.h
-	rc -r -DNVMENT_W9X -D_WIN32_WINNT=0x400 -fo$(DEVICE).res ..\nvment.rc
+$(DEVICE).res: ..\nvmewin.rc ..\nvmever.h
+	rc -r -DNVMEWIN_W9X -D_WIN32_WINNT=0x400 -fo$(DEVICE).res ..\nvmewin.rc
 
 # Run on the Windows packaging host before staging the miniport.
 check-mpd: $(DEVICE).mpd

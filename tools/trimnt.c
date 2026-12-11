@@ -40,7 +40,7 @@ typedef struct {
 typedef struct { const char *Sig; ULONG On, Off, Status; } DRV;
 static const DRV g_Drivers[] = {
     { "AHCINT  ", 0x20, 0x21, 0x22 }, { "IDENT   ", 0x20, 0x21, 0x22 },
-    { "MMCSDNT ", 0x20, 0x21, 0x22 }, { "NVMENT  ", 0x1001, 0x1002, 0x1004 },
+    { "MMCSDNT ", 0x20, 0x21, 0x22 }, { "NVMEWIN  ", 0x1001, 0x1002, 0x1004 },
 };
 #define NDRV (int)(sizeof(g_Drivers) / sizeof(g_Drivers[0]))
 
@@ -89,7 +89,7 @@ static int Miniport(HANDLE Port, const DRV *Drv, ULONG Code, BYTE *Data, ULONG L
 }
 
 /* TRIM_STATUS of the disk at Addr; 0 when the driver has none (before
-   AHCINT 1.8 / IDENT 1.3 / MMCSDNT 1.3 / NVMENT 3.3) */
+   AHCINT 1.8 / IDENT 1.3 / MMCSDNT 1.3 / NVMEWIN 3.3) */
 static int Status(HANDLE Port, const DRV *Drv, const SCSIADDR *Addr, TRIMST *St)
 {
     St->PathId = Addr->PathId;

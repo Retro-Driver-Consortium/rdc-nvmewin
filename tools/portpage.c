@@ -1,15 +1,18 @@
 /*
- * portpage.c - Device Manager property page for AHCINT, IDENT, the RDC NVMe driver for Windows and
- * MMCSDNT (Windows 2000 / XP / Server 2003, x86 and x64)
+ * portpage.c - Device Manager property page for AHCIWIN, IDEWIN, NVMEWIN (the
+ * RDC NVMe driver for Windows) and MMCWIN (Windows 2000 / XP / Server 2003,
+ * x86 and x64)
  *
- * The page lists the ports (AHCINT), channels and devices (IDENT),
- * NVMe namespaces or slots (MMCSDNT) of one controller with a check
+ * The page lists the ports (AHCIWIN), channels and devices (IDEWIN),
+ * NVMe namespaces or slots (MMCWIN) of one controller with a check
  * box each. A cleared box becomes an OFF= item for that controller in the
  * DriverParameters value of the driver's service; the driver reads it
- * when the controller starts. IDENT also lists each device's transfer
- * mode: "PIO only" becomes a PIO= item. Built once per driver:
- *   PP_AHCI -> ahcipp.dll, PP_IDE -> identpp.dll,
- *   PP_NVME -> nvmewpp.dll, PP_MMC -> mmcsdpp.dll
+ * when the controller starts. IDEWIN also lists each device's transfer
+ * mode: "PIO only" becomes a PIO= item. IDEWIN and AHCIWIN also have the
+ * transfer-mode overrides (32BITMODE=, BLOCKMODE=, PIOMODE=, UDMAMODE=) as
+ * drop-down lists. Built once per driver:
+ *   PP_AHCI -> ahciwpp.dll, PP_IDE -> idewpp.dll,
+ *   PP_NVME -> nvmewpp.dll, PP_MMC -> mmcwpp.dll
  * INF: HKR,,EnumPropPages32,,"<dll>,PortPageProvider"
  *
  * Also exported for scripted tests: PortPageTest (rundll32 entry,
@@ -20,7 +23,7 @@
  * \\.\ScsiN:, DriverParameters as above) and Windows 95/98/Me (the
  * AdapterSettings value of each controller's driver key; no live device
  * list there). It runs on 2000/XP as well:
- *   PP_AHCI -> ahcicfg.exe, PP_IDE -> identcfg.exe,
+ *   PP_AHCI -> ahcicfg.exe, PP_IDE -> idecfg.exe,
  *   PP_NVME -> nvmecfg.exe, PP_MMC -> mmccfg.exe
  * "<exe> /t <controller index> <out file> [apply items]" is the scripted
  * form, as PortPageTest. nvmecfg also takes "/ns <controller index> <out
@@ -39,13 +42,13 @@
 #include <ntddscsi.h>
 
 #if defined(PP_AHCI)
-#define PP_SERVICE      "AHCINT"
-#define PP_SIGNATURE    "AHCINT  "
+#define PP_SERVICE      "AHCIWIN"
+#define PP_SIGNATURE    "AHCIWIN "
 #define PP_TITLE        "Ports"
 #define PP_COLUMN       "Port"
 #elif defined(PP_IDE)
-#define PP_SERVICE      "IDENT"
-#define PP_SIGNATURE    "IDENT   "
+#define PP_SERVICE      "IDEWIN"
+#define PP_SIGNATURE    "IDEWIN  "
 #define PP_TITLE        "Channels"
 #define PP_COLUMN       "Channel / device"
 #elif defined(PP_NVME)
@@ -55,8 +58,8 @@
 #define PP_TITLE        "Namespaces"
 #define PP_COLUMN       "Namespace"
 #elif defined(PP_MMC)
-#define PP_SERVICE      "MMCSDNT"
-#define PP_SIGNATURE    "MMCSDNT "
+#define PP_SERVICE      "MMCWIN"
+#define PP_SIGNATURE    "MMCWIN  "
 #define PP_TITLE        "Slots"
 #define PP_COLUMN       "Slot"
 #else
@@ -65,19 +68,23 @@
 
 /* The program (PP_EXE): what identifies a controller of the driver */
 #if defined(PP_AHCI)
-#define PP_MPD          "AHCINT9X.MPD"
+#define PP_MPD          "AHCIWIN.MPD"
+#define PP_MPD_OLD      "AHCINT9X.MPD"
 #define PP_LOC_SIG      PP_SIGNATURE
 #define PP_LOC_CODE     2
 #elif defined(PP_IDE)
-#define PP_MPD          "IDENT9X.MPD"
+#define PP_MPD          "IDEWIN.MPD"
+#define PP_MPD_OLD      "IDENT9X.MPD"
 #define PP_LOC_SIG      PP_SIGNATURE
 #define PP_LOC_CODE     2
 #elif defined(PP_NVME)
-#define PP_MPD          "NVMEW9X.MPD"
-#define PP_LOC_SIG      "NVMENT  "
+#define PP_MPD          "NVMEWIN.MPD"
+#define PP_MPD_OLD      "NVMEW9X.MPD"
+#define PP_LOC_SIG      "NVMEWIN "
 #define PP_LOC_CODE     0x1003
 #else
-#define PP_MPD          "MMCSD9X.MPD"
+#define PP_MPD          "MMCWIN.MPD"
+#define PP_MPD_OLD      "MMCSD9X.MPD"
 #define PP_LOC_SIG      PP_SIGNATURE
 #define PP_LOC_CODE     2
 #endif
@@ -92,6 +99,13 @@
 #define IDC_PLABEL      102
 #define IDC_PARAMS      103
 #define IDC_PIO         104
+#if defined(PP_IDE) || defined(PP_AHCI)
+#define PP_LIST_CY      100     /* room for the transfer-mode lists */
+#define PP_EXE_DY       16
+#else
+#define PP_LIST_CY      118
+#define PP_EXE_DY       0
+#endif
 
 #ifndef PP_EXE
 /* {2ACCFE60-C130-11D2-B082-00A0C91EFB8B}: ScsiPort registers it for every adapter */
@@ -534,7 +548,7 @@ static void PpFindControllers(void)
                 n = sizeof(value);
                 value[0] = 0;
                 if (RegQueryValueExA(k, "PortDriver", NULL, &type, (LPBYTE)value, &n) != ERROR_SUCCESS) value[0] = 0;
-                if (lstrcmpiA(value, PP_MPD) == 0) {
+                if (lstrcmpiA(value, PP_MPD) == 0 || lstrcmpiA(value, PP_MPD_OLD) == 0) {
                     memset(c, 0, sizeof(*c));
                     c->Port = -1;
                     lstrcpyA(c->Key, key);
@@ -1091,22 +1105,138 @@ static HWND PpControl(HWND dlg, const char *cls, const char *text, DWORD style, 
     return w;
 }
 
+
+#if defined(PP_IDE) || defined(PP_AHCI)
+/* Transfer-mode overrides as drop-down lists: each one an item of the
+   driver parameters (32BITMODE=0/1, BLOCKMODE=0/1, PIOMODE=1..4,
+   UDMAMODE=0..7; "auto" is no item). AHCIWIN has the last two only (an
+   AHCI port moves every block by DMA). The edit box stays the record:
+   the lists follow it, and a choice in a list rewrites it. */
+#define PP_XFER         1
+#define IDC_XFER0       120
+static const char *const PpXferKey[4] = { "32BITMODE=", "BLOCKMODE=", "PIOMODE=", "UDMAMODE=" };
+static const char *const PpXferText[4][10] = {
+    { "32-bit PIO: auto", "32-bit PIO: off", "32-bit PIO: on", NULL },
+    { "Block mode: auto", "Block mode: off", "Block mode: on", NULL },
+    { "PIO mode: auto", "PIO mode 1", "PIO mode 2", "PIO mode 3", "PIO mode 4", NULL },
+    { "UDMA: auto", "UDMA 0", "UDMA 1", "UDMA 2", "UDMA 3", "UDMA 4", "UDMA 5", "UDMA 6", "UDMA 7", NULL }
+};
+#if defined(PP_IDE)
+#define PP_XFER_FIRST   0
+#else
+#define PP_XFER_FIRST   2
+#endif
+
+/* Does the item at p start with key k? (UUDMAMODE= counts as UDMAMODE=);
+   *len = the length of the key as written */
+static BOOL PpXferMatch(const char *p, int k, int *len)
+{
+    const char *key = PpXferKey[k];
+    int i, off = 0;
+    if (k == 3 && PpUpper(p[0]) == 'U' && PpUpper(p[1]) == 'U') off = 1;
+    for (i = 0; key[i] != 0; i++) {
+        if (PpUpper(p[off + i]) != key[i]) return FALSE;
+    }
+    *len = off + i;
+    return TRUE;
+}
+
+/* The value of key k in the parameters, or -1 */
+static int PpXferGet(const char *params, int k)
+{
+    const char *p = params;
+    int len;
+    while (*p) {
+        while (*p == ' ' || *p == ';' || *p == ',') p++;
+        if (*p == 0) break;
+        if (PpXferMatch(p, k, &len) && p[len] >= '0' && p[len] <= '9') return p[len] - '0';
+        while (*p && *p != ' ' && *p != ';') p++;
+    }
+    return -1;
+}
+
+/* The parameters without key k, then "key=value" when value >= 0 */
+static void PpXferSet(const char *in, char *out, int size, int k, int value)
+{
+    const char *p = in;
+    int n = 0, len, i;
+    out[0] = 0;
+    while (*p) {
+        const char *start;
+        while (*p == ' ' || *p == ';') p++;
+        if (*p == 0) break;
+        start = p;
+        while (*p && *p != ' ' && *p != ';') p++;
+        if (PpXferMatch(start, k, &len)) continue;
+        if (n != 0 && n < size - 1) out[n++] = ' ';
+        for (i = 0; start + i < p && n < size - 1; i++) out[n++] = start[i];
+        out[n] = 0;
+    }
+    if (value >= 0 && n + 14 < size) {
+        if (n != 0) out[n++] = ' ';
+        for (i = 0; PpXferKey[k][i] != 0; i++) out[n++] = PpXferKey[k][i];
+        out[n++] = (char)('0' + value);
+        out[n] = 0;
+    }
+}
+
+/* The lists: one row at (x, y), width cx each */
+static void PpXferCreate(HWND dlg, int x, int y, int cx)
+{
+    int k, i;
+    for (k = PP_XFER_FIRST; k < 4; k++, x += cx + 3) {
+        HWND c = PpControl(dlg, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, x, y, cx, 90,
+                           IDC_XFER0 + k);
+        for (i = 0; PpXferText[k][i] != NULL; i++) SendMessageA(c, CB_ADDSTRING, 0, (LPARAM)PpXferText[k][i]);
+        SendMessageA(c, CB_SETCURSEL, 0, 0);
+    }
+}
+
+/* The lists from the edit box */
+static void PpXferFromText(HWND dlg, HWND edit)
+{
+    char params[PP_PARAM_LEN];
+    int k, v, sel;
+    GetWindowTextA(edit, params, sizeof(params));
+    for (k = PP_XFER_FIRST; k < 4; k++) {
+        v = PpXferGet(params, k);
+        if (k < 2) sel = (v == 0) ? 1 : (v == 1) ? 2 : 0;
+        else if (k == 2) sel = (v >= 1 && v <= 4) ? v : 0;
+        else sel = (v >= 0 && v <= 7) ? v + 1 : 0;           /* UDMA 0-7 */
+        SendDlgItemMessageA(dlg, IDC_XFER0 + k, CB_SETCURSEL, sel, 0);
+    }
+}
+
+/* A choice in list k: the edit box rewritten (its EN_CHANGE follows) */
+static void PpXferChosen(HWND dlg, HWND edit, int k)
+{
+    char in[PP_PARAM_LEN], out[PP_PARAM_LEN];
+    int sel = (int)SendDlgItemMessageA(dlg, IDC_XFER0 + k, CB_GETCURSEL, 0, 0), v;
+    if (k < 2) v = (sel == 1) ? 0 : (sel == 2) ? 1 : -1;
+    else if (k == 2) v = (sel >= 1) ? sel : -1;
+    else v = (sel >= 1) ? sel - 1 : -1;
+    GetWindowTextA(edit, in, sizeof(in));
+    PpXferSet(in, out, sizeof(out), k, v);
+    SetWindowTextA(edit, out);
+}
+#endif
+
 static const char PpNote[] =
 #ifdef PP_EXE
     "Select a line and press Turn on / off (or double-click it); [X] is on. "
 #endif
 #if defined(PP_AHCI)
-    "Clear a port to turn it off: AHCINT then leaves it alone (no reset, no commands, "
+    "Clear a port to turn it off: AHCIWIN then leaves it alone (no reset, no commands, "
     "its interrupts disabled) and its disk disappears."
 #elif defined(PP_IDE)
-    "Clear a channel or a device to turn it off: IDENT then leaves it alone (no reset, "
+    "Clear a channel or a device to turn it off: IDEWIN then leaves it alone (no reset, "
     "no commands) and its disk or drive disappears. DMA / PIO switches a device to PIO "
     "only (PIO=)."
 #elif defined(PP_NVME)
     "Clear a namespace to leave it out: the driver then presents no disk for it; the other "
     "namespaces move up."
 #else
-    "Clear a slot to turn it off: MMCSDNT then sets up no card in it and disables its "
+    "Clear a slot to turn it off: MMCWIN then sets up no card in it and disables its "
     "interrupts."
 #endif
 #ifdef PP_EXE
@@ -1131,7 +1261,7 @@ static INT_PTR CALLBACK PpDialog(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
         pg->Updating = TRUE;        /* the edit box reports EN_CHANGE while it is created */
         PpControl(dlg, "STATIC", PpNote, 0, 0, 7, 7, 238, 40, IDC_NOTE);
         pg->List = PpControl(dlg, WC_LISTVIEWA, "", LVS_REPORT | LVS_SINGLESEL | LVS_NOSORTHEADER |
-                             LVS_SHOWSELALWAYS | WS_TABSTOP, WS_EX_CLIENTEDGE, 7, 50, 238, 118, IDC_LIST);
+                             LVS_SHOWSELALWAYS | WS_TABSTOP, WS_EX_CLIENTEDGE, 7, 50, 238, PP_LIST_CY, IDC_LIST);
         SendMessageA(pg->List, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT);
         GetClientRect(pg->List, &rc);
         memset(&col, 0, sizeof(col));
@@ -1149,8 +1279,12 @@ static INT_PTR CALLBACK PpDialog(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
         col.pszText = (LPSTR)"Mode";
         col.cx = (rc.right - rc.left) / 6;
         SendMessageA(pg->List, LVM_INSERTCOLUMNA, 2, (LPARAM)&col);
-        PpControl(dlg, "BUTTON", "&DMA / PIO", BS_PUSHBUTTON | WS_TABSTOP, 0, 7, 171, 60, 14, IDC_PIO);
-#define PP_PARAMS_Y 190
+        PpControl(dlg, "BUTTON", "&DMA / PIO", BS_PUSHBUTTON | WS_TABSTOP, 0, 7, 153, 60, 14, IDC_PIO);
+        PpXferCreate(dlg, 7, 170, 57);
+#define PP_PARAMS_Y 188
+#elif defined(PP_AHCI)
+        PpXferCreate(dlg, 7, 153, 80);
+#define PP_PARAMS_Y 171
 #else
 #define PP_PARAMS_Y 174
 #endif
@@ -1160,13 +1294,25 @@ static INT_PTR CALLBACK PpDialog(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
                              7, PP_PARAMS_Y + 11, 238, 13, IDC_PARAMS);
         SendMessageA(pg->Edit, EM_LIMITTEXT, PP_PARAM_LEN - 1, 0);
         PpFillList(pg);
+#ifdef PP_XFER
+        PpXferFromText(dlg, pg->Edit);
+#endif
         return TRUE;
     }
     case WM_COMMAND:
         if (pg && LOWORD(wp) == IDC_PARAMS && HIWORD(wp) == EN_CHANGE && !pg->Updating) {
             PpRowsFromText(pg);
+#ifdef PP_XFER
+            PpXferFromText(dlg, pg->Edit);
+#endif
             PropSheet_Changed(GetParent(dlg), dlg);
         }
+#ifdef PP_XFER
+        if (pg && LOWORD(wp) >= IDC_XFER0 + PP_XFER_FIRST && LOWORD(wp) <= IDC_XFER0 + 3 &&
+            HIWORD(wp) == CBN_SELCHANGE) {
+            PpXferChosen(dlg, pg->Edit, LOWORD(wp) - IDC_XFER0);
+        }
+#endif
 #if defined(PP_IDE)
         if (pg && LOWORD(wp) == IDC_PIO && HIWORD(wp) == BN_CLICKED) {
             int i = (int)SendMessageA(pg->List, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED);
@@ -1532,11 +1678,14 @@ static BOOL CALLBACK PpExeDialog(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
 #endif
         wsprintfA(label, "Driver parameters (%s):", Pp9x ? "AdapterSettings of this controller"
                                                          : PP_PRODUCT ", all controllers");
-        PpControl(dlg, "STATIC", label, 0, 0, 7, 192, 270, 9, IDC_PLABEL);
-        PpPg.Edit = PpControl(dlg, "EDIT", "", ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP, 0, 7, 203, 270, 13, IDC_PARAMS);
+#ifdef PP_XFER
+        PpXferCreate(dlg, 7, 190, (PP_XFER_FIRST == 0) ? 65 : 90);
+#endif
+        PpControl(dlg, "STATIC", label, 0, 0, 7, 192 + PP_EXE_DY, 270, 9, IDC_PLABEL);
+        PpPg.Edit = PpControl(dlg, "EDIT", "", ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP, 0, 7, 203 + PP_EXE_DY, 270, 13, IDC_PARAMS);
         SendMessageA(PpPg.Edit, EM_LIMITTEXT, PP_PARAM_LEN - 1, 0);
-        PpControl(dlg, "BUTTON", "&Store", BS_DEFPUSHBUTTON | WS_TABSTOP, 0, 166, 222, 52, 14, IDC_SAVE);
-        PpControl(dlg, "BUTTON", "Close", BS_PUSHBUTTON | WS_TABSTOP, 0, 225, 222, 52, 14, IDCANCEL);
+        PpControl(dlg, "BUTTON", "&Store", BS_DEFPUSHBUTTON | WS_TABSTOP, 0, 166, 222 + PP_EXE_DY, 52, 14, IDC_SAVE);
+        PpControl(dlg, "BUTTON", "Close", BS_PUSHBUTTON | WS_TABSTOP, 0, 225, 222 + PP_EXE_DY, 52, 14, IDCANCEL);
         PpPg.Updating = FALSE;
         if (PpCtlCount > 0) {
             SendMessageA(combo, CB_SETCURSEL, 0, 0);
@@ -1568,11 +1717,19 @@ static BOOL CALLBACK PpExeDialog(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
             if (PpSel >= 0) PpExeToggle(dlg, TRUE);
             break;
         case IDC_PARAMS:
+#ifdef PP_XFER
+            if (HIWORD(wp) == EN_CHANGE) PpXferFromText(dlg, PpPg.Edit);
+#endif
             if (HIWORD(wp) == EN_CHANGE && !PpPg.Updating && PpSel >= 0) {
                 PpExeRowsFromText(dlg);
                 PpDirty = TRUE;
             }
             break;
+#ifdef PP_XFER
+        case IDC_XFER0 + 0: case IDC_XFER0 + 1: case IDC_XFER0 + 2: case IDC_XFER0 + 3:
+            if (HIWORD(wp) == CBN_SELCHANGE && PpSel >= 0) PpXferChosen(dlg, PpPg.Edit, LOWORD(wp) - IDC_XFER0);
+            break;
+#endif
         case IDC_SAVE:
             if (PpSel >= 0) PpExeSave(dlg);
             break;
@@ -1596,7 +1753,7 @@ static PP_ALIGN4 WORD PpExeTemplate[] = {
     /* DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE */
     0x00C0, 0x90C8, 0x0000, 0x0000,
     0,
-    0, 0, 284, 244,
+    0, 0, 284, 244 + PP_EXE_DY,
     0, 0,
     'P', 'o', 'r', 't', 's', 0,
     8,

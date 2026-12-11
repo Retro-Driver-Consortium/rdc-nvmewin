@@ -1,6 +1,6 @@
 #Requires -Version 2.0
 <#
-check-mpd.ps1 <NVMEW9X.MPD> - checks the PE32 base relocation directory
+check-mpd.ps1 <NVMEWIN.MPD> - checks the PE32 base relocation directory
 before staging the Windows 9x miniport for release.
 
 Copyright (c) 2026 Retro Driver Consortium.

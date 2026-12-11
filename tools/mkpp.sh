@@ -1,13 +1,13 @@
 #!/bin/sh
-# mkpp.sh [outdir]: the Device Manager page DLLs (portpage.c) of AHCINT, IDENT, the RDC NVMe driver for Windows
-# and MMCSDNT with MinGW-w64, x86 (outdir/i386) and x64 (outdir/amd64); no C runtime
+# mkpp.sh [outdir]: the Device Manager page DLLs (portpage.c) of AHCIWIN, IDEWIN, NVMEWIN (the RDC NVMe driver
+# for Windows) and MMCWIN with MinGW-w64, x86 (outdir/i386) and x64 (outdir/amd64); no C runtime
 set -e
 cd "$(dirname "$0")"; O=${1:-pp}; mkdir -p $O/i386 $O/amd64
 F="-Os -ffreestanding -fno-builtin -nostdlib -fno-stack-protector -mno-stack-arg-probe -fno-asynchronous-unwind-tables -Wall -shared -DWINVER=0x0500 -D_WIN32_WINNT=0x0500 -D_WIN32_IE=0x0500"
 L="-lsetupapi -lcomctl32 -luser32 -ladvapi32 -lkernel32"
-for d in "PP_AHCI ahcipp" "PP_IDE identpp" "PP_NVME nvmewpp" "PP_MMC mmcsdpp"; do set -- $d
+for d in "PP_AHCI ahciwpp" "PP_IDE idewpp" "PP_NVME nvmewpp" "PP_MMC mmcwpp"; do set -- $d
   res32= res64=
-  if [ "$1" = PP_NVME ]; then
+  if [ "$1" = PP_NVME ] && [ -f nvmeport.rc ]; then
     res32="$O/i386/nvmeport.res.o"
     res64="$O/amd64/nvmeport.res.o"
     i686-w64-mingw32-windres -O coff nvmeport.rc "$res32"

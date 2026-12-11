@@ -3,8 +3,8 @@
 // Contains all defines, constants, and type definitions
 //
 
-#ifndef _NVMENT_H_
-#define _NVMENT_H_
+#ifndef _NVMEWIN_H_
+#define _NVMEWIN_H_
 
 #include <miniport.h>
 #include <scsi.h>
@@ -24,16 +24,19 @@ VOID  ScsiPortWriteRegisterUlong(PULONG Register, ULONG Value);
 #include "nvme.h"
 #include "scsiext.h"
 #include "vmdcore.h"
+#define MSIXCORE_TYPES_ONLY
+#include "msixcore.h"                   // MSI-X / MSI (MPL-2.0, from msi4nt)
+#undef MSIXCORE_TYPES_ONLY
 
-//#define NVMENT_DBG
+//#define NVMEWIN_DBG
 // extra spammy logging for NVMe commands
-//#define NVMENT_DBG_CMD
-//#define NVMENT_DBG_EXTRA
+//#define NVMEWIN_DBG_CMD
+//#define NVMEWIN_DBG_EXTRA
 // uncomment to enable debugging and logging
 /* for debug messages use
  * ScsiDebugPrint(0, "RDC NVMe driver for Windows: ...\n");
  * it seems only level 0 messages are displayed, possibly registry changes are needed
- * #define NVMENT_DBG_STATS
+ * #define NVMEWIN_DBG_STATS
  */
 
 //
@@ -87,94 +90,94 @@ VOID  ScsiPortWriteRegisterUlong(PULONG Register, ULONG Value);
 // SlotNumber/MaximumNumberOfTargets, its HAL has no PCI configuration access
 // and ScsiPortSetBusDataByOffset/ScsiPortValidateRange do not exist.
 //
-#if defined(_X86_) && (_WIN32_WINNT < 0x500) && !defined(NVMENT_W9X)
-#define NVMENT_NT31_COMPAT
+#if defined(_X86_) && (_WIN32_WINNT < 0x500) && !defined(NVMEWIN_W9X)
+#define NVMEWIN_NT31_COMPAT
 #endif
 
 //
-// Windows 95/98/Me (NVMENT_W9X, NVMEW9X.MPD): the NT 4.0 interface of
+// Windows 95/98/Me (NVMEWIN_W9X, NVMEWIN.MPD): the NT 4.0 interface of
 // SCSIPORT.PDR. Registers are mapped with the VMM's _MapPhysToLinear,
 // requests go one at a time per LU, and completions are polled (Fast
 // Polling) unless "IRQ=1" is given.
 //
-#ifdef NVMENT_W9X
+#ifdef NVMEWIN_W9X
 #if (_WIN32_WINNT >= 0x500)
-#error NVMENT_W9X is the NT 4.0 interface
+#error NVMEWIN_W9X is the NT 4.0 interface
 #endif
 PVOID __cdecl NvmeMapPhysToLinear(ULONG PhysAddr, ULONG nBytes, ULONG Flags);
 ULONG __cdecl NvmeCopyPageTable(ULONG LinPgNum, ULONG nPages, PULONG PageBuf, ULONG Flags);
 // x86 pages and page-table entries, as VMM's _CopyPageTable gives them
-#define NVMENT_X86_PAGE_SHIFT           12
-#define NVMENT_X86_PAGE_MASK            0x00000FFFUL
-#define NVMENT_X86_PTE_PRESENT          0x00000001UL
+#define NVMEWIN_X86_PAGE_SHIFT           12
+#define NVMEWIN_X86_PAGE_MASK            0x00000FFFUL
+#define NVMEWIN_X86_PTE_PRESENT          0x00000001UL
 #endif
 
 #ifndef FIELD_OFFSET
 #define FIELD_OFFSET(type, field)       ((LONG)&(((type *)0)->field))
 #endif
 
-#ifdef NVMENT_NT31_COMPAT
-#define NVMENT_HWINIT_SIZE_NT31         ((ULONG)FIELD_OFFSET(HW_INITIALIZATION_DATA, VendorId))
-#define NVMENT_HWINIT_SIZE_NT35         ((ULONG)FIELD_OFFSET(HW_INITIALIZATION_DATA, DeviceId) + sizeof(PVOID))
+#ifdef NVMEWIN_NT31_COMPAT
+#define NVMEWIN_HWINIT_SIZE_NT31         ((ULONG)FIELD_OFFSET(HW_INITIALIZATION_DATA, VendorId))
+#define NVMEWIN_HWINIT_SIZE_NT35         ((ULONG)FIELD_OFFSET(HW_INITIALIZATION_DATA, DeviceId) + sizeof(PVOID))
 // ConfigInfo field present in the structure ScsiPort handed us?
-#define NVMENT_CONFIG_HAS(ci, field)    ((ci)->Length >= (ULONG)FIELD_OFFSET(PORT_CONFIGURATION_INFORMATION, field) + sizeof((ci)->field))
+#define NVMEWIN_CONFIG_HAS(ci, field)    ((ci)->Length >= (ULONG)FIELD_OFFSET(PORT_CONFIGURATION_INFORMATION, field) + sizeof((ci)->field))
 #endif
 
 //
-// Namespaces: up to NVMENT_MAX_LUNS active namespaces; namespace n is
+// Namespaces: up to NVMEWIN_MAX_LUNS active namespaces; namespace n is
 // target n / 8, LUN n % 8, so the first eight keep target 0, LUN 0-7
 //
-#define NVMENT_MAX_LUNS                 32
-#define NVMENT_LUNS_PER_TARGET          8
-#define NVMENT_TARGETS                  (NVMENT_MAX_LUNS / NVMENT_LUNS_PER_TARGET)
-#define NVMENT_INITIATOR_ID             NVMENT_TARGETS      // past the last target
-#define NVME_LUN_INDEX(srb)             ((ULONG)(srb)->TargetId * NVMENT_LUNS_PER_TARGET + (srb)->Lun)
-#define NVMENT_INFO_LUNS                8                   // NVMENT_INFO keeps its layout
-#define NVMENT_MAX_SG_PAGES             32      // PRP list page pool
+#define NVMEWIN_MAX_LUNS                 32
+#define NVMEWIN_LUNS_PER_TARGET          8
+#define NVMEWIN_TARGETS                  (NVMEWIN_MAX_LUNS / NVMEWIN_LUNS_PER_TARGET)
+#define NVMEWIN_INITIATOR_ID             NVMEWIN_TARGETS      // past the last target
+#define NVME_LUN_INDEX(srb)             ((ULONG)(srb)->TargetId * NVMEWIN_LUNS_PER_TARGET + (srb)->Lun)
+#define NVMEWIN_INFO_LUNS                8                   // NVMEWIN_INFO keeps its layout
+#define NVMEWIN_MAX_SG_PAGES             32      // PRP list page pool
 //
-// I/O queue pairs: up to NVMENT_MAX_IO_QUEUES (QID 1..n, a page each for
+// I/O queue pairs: up to NVMEWIN_MAX_IO_QUEUES (QID 1..n, a page each for
 // the submission and the completion queue), all on interrupt vector 0
 // (ScsiPort connects one interrupt). A command goes to the queue with the
 // fewest commands outstanding. QUEUES=n (1-4) sets the number; the dump
 // stack uses one.
 //
-#define NVMENT_MAX_IO_QUEUES            4
-#define NVMENT_MAX_CONTROLLERS          32
+#define NVMEWIN_MAX_IO_QUEUES            4
+#define NVMEWIN_MAX_CONTROLLERS          32
 
 //
 // Timeouts
 //
-#define NVMENT_ADMIN_TIMEOUT_MS         5000    // synchronous admin commands
-#define NVMENT_HOTPLUG_ADMIN_MS         100     // namespace list read by the hot-plug check
-#define NVMENT_MAX_META                 16      // metadata bytes per block the driver keeps in one page
+#define NVMEWIN_ADMIN_TIMEOUT_MS         5000    // synchronous admin commands
+#define NVMEWIN_HOTPLUG_ADMIN_MS         100     // namespace list read by the hot-plug check
+#define NVMEWIN_MAX_META                 16      // metadata bytes per block the driver keeps in one page
 //
-// Polling (no interrupt): the first NVMENT_POLL_SPINS microseconds of
+// Polling (no interrupt): the first NVMEWIN_POLL_SPINS microseconds of
 // checks follow each other without a pause, so that a command done within
 // microseconds is seen at once; then one check per microsecond. A check
 // counts as its pause plus its register reads, so the time limits hold.
 //
-#define NVMENT_POLL_SPINS               64
-#define NVMENT_POLL_INTERVAL_USEC       1
-#define NVMENT_POLL_STEP(elapsed, reads) { if ((elapsed) >= NVMENT_POLL_SPINS) ScsiPortStallExecution(NVMENT_POLL_INTERVAL_USEC); (elapsed) += NVMENT_POLL_INTERVAL_USEC + (reads); }
-#define NVMENT_WATCHDOG_USEC            100000  // interrupt watchdog while commands are outstanding
-#define NVMENT_HOTPLUG_USEC             1000000 // controller checked this often (unless HOTPLUG=0)
-#define NVMENT_HOTPLUG_GRACE_USEC       3000000 // nominal hold from link-loss detection
-#define NVMENT_HOTPLUG_SETUP_POLL_USEC  10000   // pending setup/SHN poll cadence
-#define NVMENT_HOTPLUG_CACHE_USEC        500000  // SHN before resetting a responsive controller
-#define NVMENT_PORT_SHUTDOWN_USEC        1000000 // SHN budget during Stop/SaveState
-#define NVMENT_HOTPLUG_TICK_STALL_USEC  2000    // probe and FIFO stall budget
-#define NVMENT_HOTPLUG_ADMIN_STALL_USEC 10000   // timer stall budget when an admin CID is pending
-#define NVMENT_HOTPLUG_ADMIN_TIMEOUT_USEC 500000 // per-command recovery timeout across ticks
-#define NVMENT_HOTPLUG_RETRY_MAX_USEC   32000000
-#define NVMENT_HOTPLUG_SETUP_USEC       50000   // stall budget for the synchronous port reset
-#define NVMENT_HOTPLUG_NS_TICKS         2       // ... and the namespace list every so many checks
-#define NVMENT_POLL_DRAIN_TICKS         100     // watchdog ticks the timer polls after the switch to Fast Polling
-#define NVMENT_AER_LOG_TICKS            5       // an event's log page read unanswered after so many checks: events end
-#define NVMENT_APST_MAX_LATENCY_US      100000  // APST: deepest state with an exit latency up to 100 ms
-#define NVMENT_HMB_MAX_MB               64      // host memory buffer: at most this, and 1/16 of the RAM
-#define NVMENT_HMB_CHUNK                0x400000 // largest piece asked for at once (4 MB)
-#define NVMENT_HMB_MAX_ENTRIES          256     // descriptors in one page
-#define NVMENT_MISSED_IRQ_LIMIT         5       // watchdog finds lost interrupts this often -> Fast Polling
+#define NVMEWIN_POLL_SPINS               64
+#define NVMEWIN_POLL_INTERVAL_USEC       1
+#define NVMEWIN_POLL_STEP(elapsed, reads) { if ((elapsed) >= NVMEWIN_POLL_SPINS) ScsiPortStallExecution(NVMEWIN_POLL_INTERVAL_USEC); (elapsed) += NVMEWIN_POLL_INTERVAL_USEC + (reads); }
+#define NVMEWIN_WATCHDOG_USEC            100000  // interrupt watchdog while commands are outstanding
+#define NVMEWIN_HOTPLUG_USEC             1000000 // controller checked this often (unless HOTPLUG=0)
+#define NVMEWIN_HOTPLUG_GRACE_USEC       3000000 // nominal hold from link-loss detection
+#define NVMEWIN_HOTPLUG_SETUP_POLL_USEC  10000   // pending setup/SHN poll cadence
+#define NVMEWIN_HOTPLUG_CACHE_USEC        500000  // SHN before resetting a responsive controller
+#define NVMEWIN_PORT_SHUTDOWN_USEC        1000000 // SHN budget during Stop/SaveState
+#define NVMEWIN_HOTPLUG_TICK_STALL_USEC  2000    // probe and FIFO stall budget
+#define NVMEWIN_HOTPLUG_ADMIN_STALL_USEC 10000   // timer stall budget when an admin CID is pending
+#define NVMEWIN_HOTPLUG_ADMIN_TIMEOUT_USEC 500000 // per-command recovery timeout across ticks
+#define NVMEWIN_HOTPLUG_RETRY_MAX_USEC   32000000
+#define NVMEWIN_HOTPLUG_SETUP_USEC       50000   // stall budget for the synchronous port reset
+#define NVMEWIN_HOTPLUG_NS_TICKS         2       // ... and the namespace list every so many checks
+#define NVMEWIN_POLL_DRAIN_TICKS         100     // watchdog ticks the timer polls after the switch to Fast Polling
+#define NVMEWIN_AER_LOG_TICKS            5       // an event's log page read unanswered after so many checks: events end
+#define NVMEWIN_APST_MAX_LATENCY_US      100000  // APST: deepest state with an exit latency up to 100 ms
+#define NVMEWIN_HMB_MAX_MB               64      // host memory buffer: at most this, and 1/16 of the RAM
+#define NVMEWIN_HMB_CHUNK                0x400000 // largest piece asked for at once (4 MB)
+#define NVMEWIN_HMB_MAX_ENTRIES          256     // descriptors in one page
+#define NVMEWIN_MISSED_IRQ_LIMIT         5       // watchdog finds lost interrupts this often -> Fast Polling
 
 //
 // Queue sizes and scatter-gather limits
@@ -219,7 +222,7 @@ typedef struct _NVME_QUEUE {
 //
 // SRB Extension - per-request data stored by ScsiPort
 //
-#define NVMENT_XBOUNCE_PAGES    32      // 128 KB, the largest 9x transfer
+#define NVMEWIN_XBOUNCE_PAGES    32      // 128 KB, the largest 9x transfer
 
 typedef struct _NVME_SRB_EXTENSION {
     UCHAR PrpListPage;              // Which PRP list page is allocated (0xFF if none)
@@ -282,65 +285,65 @@ typedef struct _NVME_LUN {
 } NVME_LUN, *PNVME_LUN;
 
 //
-// "NVMENT" IOCTL control codes (SRB_IO_CONTROL.ControlCode)
+// "NVMEWIN" IOCTL control codes (SRB_IO_CONTROL.ControlCode)
 //
-#define NVMENT_IOCTL_QUERY_INFO       0x1000
-#define NVMENT_IOCTL_TRIM_MODE_ON     0x1001
-#define NVMENT_IOCTL_TRIM_MODE_OFF    0x1002
-#define NVMENT_IOCTL_GET_LOCATION     0x1003  // ULONG: bus << 16 | device << 8 | function
-#define NVMENT_IOCTL_TRIM_STATUS      0x1004  // NVMENT_TRIM_STATUS after the header
-#define NVMENT_IOCTL_POWER_DOWN       0x1010  // shutdown notification; the next request or POWER_UP brings it back
-#define NVMENT_IOCTL_POWER_UP         0x1011
+#define NVMEWIN_IOCTL_QUERY_INFO       0x1000
+#define NVMEWIN_IOCTL_TRIM_MODE_ON     0x1001
+#define NVMEWIN_IOCTL_TRIM_MODE_OFF    0x1002
+#define NVMEWIN_IOCTL_GET_LOCATION     0x1003  // ULONG: bus << 16 | device << 8 | function
+#define NVMEWIN_IOCTL_TRIM_STATUS      0x1004  // NVMEWIN_TRIM_STATUS after the header
+#define NVMEWIN_IOCTL_POWER_DOWN       0x1010  // shutdown notification; the next request or POWER_UP brings it back
+#define NVMEWIN_IOCTL_POWER_UP         0x1011
 
-#define NVMENT_INFO_POLLING             0x00000001  // Fast Polling (no interrupt in use)
-#define NVMENT_INFO_POWERED_DOWN        0x00000002
-#define NVMENT_INFO_VWC                 0x00000004  // volatile write cache enabled
-#define NVMENT_INFO_TRIM_MODE           0x00000008  // writes of the TRIM pattern become deallocates
-#define NVMENT_INFO_APST                0x00000010  // autonomous power state transitions on
-#define NVMENT_INFO_HMB                 0x00000020  // host memory buffer given to the controller
+#define NVMEWIN_INFO_POLLING             0x00000001  // Fast Polling (no interrupt in use)
+#define NVMEWIN_INFO_POWERED_DOWN        0x00000002
+#define NVMEWIN_INFO_VWC                 0x00000004  // volatile write cache enabled
+#define NVMEWIN_INFO_TRIM_MODE           0x00000008  // writes of the TRIM pattern become deallocates
+#define NVMEWIN_INFO_APST                0x00000010  // autonomous power state transitions on
+#define NVMEWIN_INFO_HMB                 0x00000020  // host memory buffer given to the controller
 
 //
 // TRIM_STATUS: in the address of a namespace, out whether its pattern
 // writes become deallocates and the adapter's byte counts since TRIM_MODE_ON
 //
-typedef struct _NVMENT_TRIM_STATUS {
+typedef struct _NVMEWIN_TRIM_STATUS {
     UCHAR PathId;
     UCHAR TargetId;
     UCHAR Lun;
-    UCHAR Flags;                        // NVMENT_TRIM_STATUS_xxx
+    UCHAR Flags;                        // NVMEWIN_TRIM_STATUS_xxx
     ULONG BlockSize;                    // bytes per logical block of the disk
     ULONG TrimmedLow;                   // pattern writes deallocated
     ULONG TrimmedHigh;
     ULONG WrittenLow;                   // pattern writes the medium got as data
     ULONG WrittenHigh;
-} NVMENT_TRIM_STATUS, *PNVMENT_TRIM_STATUS;
+} NVMEWIN_TRIM_STATUS, *PNVMEWIN_TRIM_STATUS;
 
-#define NVMENT_TRIM_STATUS_PRESENT      0x01    // a namespace at that address
-#define NVMENT_TRIM_STATUS_CAN_TRIM     0x02    // its pattern writes become deallocates
-#define NVMENT_TRIM_STATUS_MODE_ON      0x04
+#define NVMEWIN_TRIM_STATUS_PRESENT      0x01    // a namespace at that address
+#define NVMEWIN_TRIM_STATUS_CAN_TRIM     0x02    // its pattern writes become deallocates
+#define NVMEWIN_TRIM_STATUS_MODE_ON      0x04
 
-typedef struct _NVMENT_INFO {
-    ULONG Version;                                  // NVMENT_DRIVER_VERSION
+typedef struct _NVMEWIN_INFO {
+    ULONG Version;                                  // NVMEWIN_DRIVER_VERSION
     ULONG NvmeVersion;                              // controller VS register
-    ULONG Flags;                                    // NVMENT_INFO_xxx
+    ULONG Flags;                                    // NVMEWIN_INFO_xxx
     ULONG LunCount;
     ULONG PowerState;                               // current NVMe power state
     ULONG MaxTransfer;                              // bytes
     ULONG QueueDepthMax;
     ULONG InterruptCount;
-    ULONG NamespaceId[NVMENT_INFO_LUNS];            // the first eight
-    ULONG BlockSize[NVMENT_INFO_LUNS];
-    ULONGLONG SizeInBlocks[NVMENT_INFO_LUNS];
+    ULONG NamespaceId[NVMEWIN_INFO_LUNS];            // the first eight
+    ULONG BlockSize[NVMEWIN_INFO_LUNS];
+    ULONGLONG SizeInBlocks[NVMEWIN_INFO_LUNS];
     // 3.3: only when the buffer has room for them
     ULONG IoQueues;                                 // I/O queue pairs in use
     ULONG IoQueueEntries;                           // entries per queue
-} NVMENT_INFO, *PNVMENT_INFO;
-#define NVMENT_INFO_SIZE_V1             ((ULONG)FIELD_OFFSET(NVMENT_INFO, IoQueues))
+} NVMEWIN_INFO, *PNVMEWIN_INFO;
+#define NVMEWIN_INFO_SIZE_V1             ((ULONG)FIELD_OFFSET(NVMEWIN_INFO, IoQueues))
 
-#define NVMENT_DRIVER_VERSION   0x03030000  // 3.3
+#define NVMEWIN_DRIVER_VERSION   0x03050000  // 3.5
 
 // Intel VMD: NVMe controllers taken per VMD
-#define NVMENT_VMD_MAX_CHILDREN         8
+#define NVMEWIN_VMD_MAX_CHILDREN         8
 
 //
 // Device extension structure - stores per-adapter data
@@ -386,7 +389,7 @@ typedef struct _HW_DEVICE_EXTENSION {
     // PRP list pages for scatter-gather (shared pool, allocated after init)
     // Note: During init, UtilityBuffer points to the same memory
     PHYSICAL_ADDRESS PrpListPagesPhys;              // Offset 0xC0 (192) [8-byte aligned]
-    PHYSICAL_ADDRESS PrpPagePhys[NVMENT_MAX_SG_PAGES]; // every pool page (not contiguous on 9x)
+    PHYSICAL_ADDRESS PrpPagePhys[NVMEWIN_MAX_SG_PAGES]; // every pool page (not contiguous on 9x)
     PVOID PrpListPages;                             // Offset 0xC8 (200)
     ULONG PrpListPageBitmap;                        // Offset 0xCC (204)
 
@@ -439,7 +442,7 @@ typedef struct _HW_DEVICE_EXTENSION {
     ULONG TrimWrittenBytes[2];
 
     // Namespaces (LUN n = Luns[n])
-    NVME_LUN Luns[NVMENT_MAX_LUNS];
+    NVME_LUN Luns[NVMEWIN_MAX_LUNS];
     ULONG LunCount;
 
     // Controller features (Identify Controller)
@@ -495,7 +498,7 @@ typedef struct _HW_DEVICE_EXTENSION {
     ULONGLONG HpPciSerial;
     UCHAR HpPciDsnState;
     BOOLEAN HpPciBaseIdsValid;
-#ifdef NVMENT_W9X
+#ifdef NVMEWIN_W9X
     BOOLEAN HpPciViaPorts;
     BOOLEAN HpPciWriteRefused;
 #else
@@ -503,7 +506,7 @@ typedef struct _HW_DEVICE_EXTENSION {
 #endif
     ULONG HpRetryDelayUsec, HpRetryLeftUsec;
     PSCSI_REQUEST_BLOCK HpPolling;
-    ULONG HpWrites[NVMENT_MAX_LUNS], HpTotalWrites;
+    ULONG HpWrites[NVMEWIN_MAX_LUNS], HpTotalWrites;
     BOOLEAN HpTimerSetup;
     BOOLEAN HpSetupYield;                           // setup is waiting, rather than failed
     BOOLEAN HpAdminPending;                         // setup owns ADMIN_CID_SYNC across calls
@@ -513,7 +516,7 @@ typedef struct _HW_DEVICE_EXTENSION {
     ULONG HpSetupPreviousTransfer;
     ULONG HpSetupStage, HpQueueStage, HpQueuesWanted;
     ULONG HpNsCursor, HpNsCount;
-    ULONG HpNsIds[NVMENT_MAX_LUNS * 2];
+    ULONG HpNsIds[NVMEWIN_MAX_LUNS * 2];
     BOOLEAN HpNsRetry;
     BOOLEAN HpSetupFailed;                          // a polled admin command timed out in setup
     ULONG HpTimerMs;                                // nominal elapsed ScsiPort timer intervals
@@ -561,12 +564,12 @@ typedef struct _HW_DEVICE_EXTENSION {
     ULONG NsOff[16];
 
     // I/O queues 2..n (multi-queue)
-    NVME_QUEUE IoQueueMore[NVMENT_MAX_IO_QUEUES - 1];
+    NVME_QUEUE IoQueueMore[NVMEWIN_MAX_IO_QUEUES - 1];
     ULONG IoQueuesWanted;                           // QUEUES=n, or the default
     ULONG IoQueuesAllocated;                        // queue pairs with memory
     ULONG IoQueueCount;                             // created on the controller
     ULONG IoCapacity;                               // commands all of them hold
-#ifdef NVMENT_W9X
+#ifdef NVMEWIN_W9X
     // The BIOS's own I/O queue (queue ID 1), kept answering on Windows 9x:
     // see NvmeCaptureBiosQueue
     ULONG BarPhys;                                  // BAR0, physical
@@ -585,7 +588,7 @@ typedef struct _HW_DEVICE_EXTENSION {
     // entry takes dword-aligned addresses only): SCSIPORT.PDR passes them
     // on whatever the AlignmentMask. One request at a time.
     PUCHAR XBounce;
-    ULONGLONG XBouncePage[NVMENT_XBOUNCE_PAGES];
+    ULONGLONG XBouncePage[NVMEWIN_XBOUNCE_PAGES];
     PULONGLONG XBounceList;
     ULONGLONG XBounceListPhys;
     PSCSI_REQUEST_BLOCK XBounceSrb;
@@ -607,7 +610,10 @@ typedef struct _HW_DEVICE_EXTENSION {
     BOOLEAN Replaced;                               // another drive answered after a reset
     BOOLEAN IdentityHeld;                           // Prev* hold the identity a recovery still has to match
     ULONG PrevLunCount;
-    NVME_LUN PrevLuns[NVMENT_MAX_LUNS];             // original LUN positions, including holes
+    NVME_LUN PrevLuns[NVMEWIN_MAX_LUNS];             // original LUN positions, including holes
+    MSIX_STATE Msi;                                 // MSI-X / MSI on the vector ScsiPort connected
+    ULONG MsiLineVector;                            // NT 4.0: the line's vector and IRQL (HalGetInterruptVector)
+    ULONG MsiLineIrql;
 } HW_DEVICE_EXTENSION, *PHW_DEVICE_EXTENSION;
 
 // nvmevmd.c
@@ -621,10 +627,10 @@ BOOLEAN NvmeRemapAttach(IN PHW_DEVICE_EXTENSION DevExt, IN OUT PPORT_CONFIGURATI
 
 // Windows 9x: pages for the submission queue that takes the BIOS's place
 // (up to 256 entries)
-#ifdef NVMENT_W9X
-#define NVMENT_BIOS_SQ_PAGES    4
+#ifdef NVMEWIN_W9X
+#define NVMEWIN_BIOS_SQ_PAGES    4
 #else
-#define NVMENT_BIOS_SQ_PAGES    0
+#define NVMEWIN_BIOS_SQ_PAGES    0
 #endif
 
 #define NvmeIoQueue(DevExt, i)  ((i) == 0 ? &(DevExt)->IoQueue : &(DevExt)->IoQueueMore[(i) - 1])
@@ -666,7 +672,10 @@ VOID WritePciConfigWord(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Offset, IN USHO
 VOID WritePciConfigDword(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Offset, IN ULONG Value);
 ULONG GetPciConfig(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Bus, IN ULONG Slot, OUT PVOID Buffer, IN ULONG Length);
 VOID PciProbeAccess(IN PHW_DEVICE_EXTENSION DevExt);
-#ifdef NVMENT_W9X
+#ifdef NVMEWIN_NT31_COMPAT
+VOID PciResetProbe(VOID);
+#endif
+#ifdef NVMEWIN_W9X
 BOOLEAN NvmeProbeRecoveryPci(IN PHW_DEVICE_EXTENSION DevExt);
 #define NVME_RECOVERY_PCI(DevExt) (!(DevExt)->RemapNoConfig && \
                                   ((DevExt)->VmdChildCfg != NULL || (DevExt)->HpPciViaPorts))
@@ -719,6 +728,10 @@ BOOLEAN NvmeEnableHmb(IN PHW_DEVICE_EXTENSION DevExt);
 VOID NvmeFullPower(IN PHW_DEVICE_EXTENSION DevExt);
 VOID NvmeHookDeviceControl(IN PVOID DriverObject);   // nvmepdo.c (2000/XP)
 VOID NvmeHookPnp(IN PVOID DriverObject);             // nvmepdo.c (2000/XP)
+VOID NvmeDescribePciBuses(VOID);                     // nvmepdo.c (2000/XP)
+BOOLEAN NvmeIrqCaptTake(OUT PULONG Vector, OUT PULONG Irql);   // nvmepdo.c (2000/XP)
+VOID NvmeIntMask(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Mask);     // INTMS, not with MSI-X
+VOID NvmeIntUnmask(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Mask);   // INTMC, not with MSI-X
 BOOLEAN NvmeSanitizeController(IN PHW_DEVICE_EXTENSION DevExt);
 BOOLEAN NvmeInitializeController(IN PHW_DEVICE_EXTENSION DevExt);
 VOID NvmeEnableInterrupts(IN PHW_DEVICE_EXTENSION DevExt);
@@ -748,7 +761,7 @@ BOOLEAN ScsiPending(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Sr, I
 //
 // SMART/IOCTL functions
 //
-BOOLEAN HandleIO_NVMENT(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb);
+BOOLEAN HandleIO_NVMEWIN(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb);
 BOOLEAN HandleIO_SCSIDISK(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb);
 BOOLEAN HandleIO_NvmeMini(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb);
 
@@ -797,14 +810,14 @@ PHYSICAL_ADDRESS GetPrpListPagePhysical(IN PHW_DEVICE_EXTENSION DevExt, IN UCHAR
 //
 // Uncached memory allocator
 //
-#ifdef NVMENT_W9X
+#ifdef NVMEWIN_W9X
 VOID NvmeCaptureBiosQueue(IN PHW_DEVICE_EXTENSION DevExt);
 #endif
 BOOLEAN AllocateUncachedMemory(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Size, IN ULONG Alignment,
                                OUT PVOID* VirtualAddress, OUT PHYSICAL_ADDRESS* PhysicalAddress);
 
-#if !defined(NVMENT_W9X) && (_WIN32_WINNT >= 0x500)
+#if !defined(NVMEWIN_W9X) && (_WIN32_WINNT >= 0x500)
 extern BOOLEAN g_NvmeNt6;                   /* nvmepdo.c: Vista and later */
 #endif
 
-#endif // _NVMENT_H_
+#endif // _NVMEWIN_H_

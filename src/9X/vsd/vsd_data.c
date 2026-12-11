@@ -12,7 +12,7 @@
  *
  * From xHCI98's S98VSD.VXD, version 3.6.0.0
  * (https://github.com/yeokm1/xhci98, src/vsd/vsd_data.c, commit
- * 044021d0178de83f8c6b0818bc3aa1ecc10cc2f5). This layer claims NVMEW9X.
+ * 044021d0178de83f8c6b0818bc3aa1ecc10cc2f5). This layer claims NVMEWIN.
  * "Record 30" is xHCI98's design record for the layer
  * (docs/contributing/design/30-win9x-large-requests-vsd.md there); a
  * section with no record named is its.

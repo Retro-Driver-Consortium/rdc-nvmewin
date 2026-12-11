@@ -12,8 +12,8 @@
 #endif
 
 1 VERSIONINFO
-FILEVERSION NVMENT_VER_NUM
-PRODUCTVERSION NVMENT_VER_NUM
+FILEVERSION NVMEWIN_VER_NUM
+PRODUCTVERSION NVMEWIN_VER_NUM
 FILEOS VOS__WINDOWS32
 FILETYPE PORT_FILETYPE
 BEGIN
@@ -22,11 +22,11 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "FileDescription", PORT_DESCRIPTION
-            VALUE "FileVersion", NVMENT_VER_FILE_STR
+            VALUE "FileVersion", NVMEWIN_VER_FILE_STR
             VALUE "InternalName", PORT_FILENAME
             VALUE "OriginalFilename", PORT_FILENAME
             VALUE "ProductName", "RDC NVMe driver for Windows"
-            VALUE "ProductVersion", NVMENT_VER_FILE_STR
+            VALUE "ProductVersion", NVMEWIN_VER_FILE_STR
         END
     END
     BLOCK "VarFileInfo"

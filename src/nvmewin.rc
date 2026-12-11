@@ -1,0 +1,52 @@
+//
+// nvmewin.rc - version resource of nvmewin.sys / NVMEWIN.MPD
+//
+// NVMEWIN is based on nvme2k by Dominik Behr (DominBear)
+//
+
+#include <winver.h>
+#include "nvmever.h"
+
+#ifdef NVMEWIN_W9X
+#define NVMEWIN_FILE_STR             "NVMEWIN.MPD"
+#define NVMEWIN_DESCRIPTION_STR      "RDC NVMe driver for Windows"
+#define NVMEWIN_FILEOS               VOS_DOS_WINDOWS32
+#else
+#define NVMEWIN_FILE_STR             "nvmewin.sys"
+#define NVMEWIN_DESCRIPTION_STR      "RDC NVMe driver for Windows"
+#define NVMEWIN_FILEOS               VOS_NT_WINDOWS32
+#endif
+
+#ifdef RC_INVOKED
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION     NVMEWIN_VER_NUM
+PRODUCTVERSION  NVMEWIN_VER_NUM
+FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
+FILEFLAGS       0
+FILEOS          NVMEWIN_FILEOS
+FILETYPE        VFT_DRV
+FILESUBTYPE     VFT2_DRV_SYSTEM
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "ages2001"
+            VALUE "FileDescription",  NVMEWIN_DESCRIPTION_STR
+            VALUE "FileVersion",      NVMEWIN_VER_FILE_STR
+            VALUE "InternalName",     NVMEWIN_FILE_STR
+            VALUE "LegalCopyright",   "Copyright (C) 2025-2026 Dominik Behr (nvme2k), 2026 ages2001 (NVMEWIN)"
+            VALUE "OriginalFilename", NVMEWIN_FILE_STR
+            VALUE "ProductName",      "RDC NVMe driver for Windows"
+            VALUE "ProductVersion",   NVMEWIN_VER_FILE_STR
+            VALUE "Comments",         "Based on nvme2k (https://github.com/techomancer/nvme2k)"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 0x04B0
+    END
+END
+
+#endif

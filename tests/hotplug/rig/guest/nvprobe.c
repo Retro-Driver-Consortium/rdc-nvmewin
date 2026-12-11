@@ -84,7 +84,7 @@ static BOOL pnp_facts(BOOL old)
                 if (!RegOpenKeyExA(HKEY_LOCAL_MACHINE, key, 0, KEY_READ, &driver)) {
                     if (old && !service[0]) value(driver, "PortDriver", service, sizeof(service));
                     if (old && !name[0]) value(driver, "DriverDesc", name, sizeof(name));
-                    if (!lstrcmpiA(service, old ? "NVMEW9X.MPD" : "nvmewin")) {
+                    if (!lstrcmpiA(service, old ? "NVMEWIN.MPD" : "nvmewin")) {
                         bound = TRUE;
                         line("NAME", name);
                         line("BIND", service);
@@ -158,7 +158,7 @@ static BOOL snapshot(BOOL old, BOOL legacy, char tag)
         if (bound) line("BIND", "nvmewin");
     } else bound = pnp_facts(old);
     GetWindowsDirectoryA(path, sizeof(path));
-    append(path, old ? "\\SYSTEM\\IOSUBSYS\\NVMEW9X.MPD" : "\\SYSTEM32\\DRIVERS\\nvmewin.sys");
+    append(path, old ? "\\SYSTEM\\IOSUBSYS\\NVMEWIN.MPD" : "\\SYSTEM32\\DRIVERS\\nvmewin.sys");
     file_version(path);
     if (!old && GetEnvironmentVariableA("NV34_MEDIA", medium, sizeof(medium)) == 2 &&
         medium[0] >= 'A' && medium[0] <= 'Z' && medium[1] == ':') dest[0] = medium[0];
@@ -314,7 +314,7 @@ static char *word(char **cursor)
 #ifdef NV9_GUI
 static BOOL stage_9x(void)
 {
-    static const char *files[] = {"NVMEW9X.INF", "NVMEW9X.MPD", "NVMEWVSD.VXD"};
+    static const char *files[] = {"NVMEWIN.INF", "NVMEWIN.MPD", "NVMEWVSD.VXD"};
     char windows[MAX_PATH], from[MAX_PATH], to[MAX_PATH];
     unsigned int i;
     if (!GetWindowsDirectoryA(windows, sizeof(windows))) return FALSE;

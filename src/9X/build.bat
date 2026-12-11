@@ -7,7 +7,7 @@ set C16_ROOT=C:\MSVC20
 set C32_ROOT=C:\MSVC20
 set SDKROOT=C:\MSTOOLS
 set DDKROOT=C:\DDK
-set NVMENT_ROOT=C:\NVMEWIN
+set NVMEWIN_ROOT=C:\NVMEWIN
 
 set MASTER_MAKE=1
 
@@ -27,7 +27,7 @@ if not exist "%C32_ROOT%\BIN\CL.EXE" echo [build.bat] WARNING: %C32_ROOT%\BIN\CL
 if not exist "%DDKROOT%\MASTER.MK" echo [build.bat] WARNING: %DDKROOT%\MASTER.MK not found -- DDKROOT looks wrong.
 if not exist "%MASM_ROOT%\BIN\NMAKE.EXE" if not exist "%C32_ROOT%\BIN\NMAKE.EXE" echo [build.bat] WARNING: NMAKE.EXE not found under MASM_ROOT or C32_ROOT.
 
-if not exist "%NVMENT_ROOT%\nvmemain.c" echo [build.bat] WARNING: %NVMENT_ROOT%\nvmemain.c not found -- NVMENT_ROOT looks wrong.
+if not exist "%NVMEWIN_ROOT%\nvmemain.c" echo [build.bat] WARNING: %NVMEWIN_ROOT%\nvmemain.c not found -- NVMEWIN_ROOT looks wrong.
 
-cd %NVMENT_ROOT%\9X
+cd %NVMEWIN_ROOT%\9X
 nmake

@@ -51,7 +51,7 @@ def package_files(leg):
     if leg.family == "legacy":
         return ["NT/floppy/" + f for f in ("disk1", "oemsetup.inf", "nvmewin.sys", "txtsetup.oem")]
     if leg.family == "9x":
-        return ["9X/" + f for f in ("nvmew9x.inf", "NVMEW9X.MPD", "NVMEWVSD.VXD")]
+        return ["9X/" + f for f in ("nvmewin.inf", "NVMEWIN.MPD", "NVMEWVSD.VXD")]
     return ["2KXP/nvmewin.inf", f"2KXP/{leg.arch}/nvmewin.sys", f"2KXP/{leg.arch}/nvmewpp.dll"]
 
 
@@ -222,8 +222,8 @@ def collect_9x_disk(args):
     """Read the stopped overlay even when Windows could not return to Run."""
     logs = ("BOOTLOG.TXT", "BOOTLOG.PRV", "NV34/BOOTBASE.TXT",
             "WINDOWS/IOS.LOG", "SETUPLOG.TXT", "WINDOWS/SETUPAPI.LOG")
-    images = ("WINDOWS/SYSTEM/IOSUBSYS/NVMEW9X.MPD", "WINDOWS/SYSTEM/IOSUBSYS/NVMEWVSD.VXD")
-    staged = ("NV34/NVMEW9X.INF", "WINDOWS/INF/NVMEW9X.INF") if args.diagnostic9 == "control" else ()
+    images = ("WINDOWS/SYSTEM/IOSUBSYS/NVMEWIN.MPD", "WINDOWS/SYSTEM/IOSUBSYS/NVMEWVSD.VXD")
+    staged = ("NV34/NVMEWIN.INF", "WINDOWS/INF/NVMEWIN.INF") if args.diagnostic9 == "control" else ()
     found = {}
     with tempfile.TemporaryDirectory(dir=args.work) as temporary:
         raw = Path(temporary) / "system.raw"

@@ -1,12 +1,12 @@
 #!/bin/sh
-# mkcfg.sh [outdir]: the port programs (portpage.c with PP_EXE) of AHCINT, IDENT, the RDC NVMe driver for Windows and
-# MMCSDNT for Windows NT 3.1-4.0 and 95/98/Me (x86, runs on 2000/XP too); no C runtime
+# mkcfg.sh [outdir]: the port programs (portpage.c with PP_EXE) of AHCIWIN, IDEWIN, NVMEWIN (the RDC NVMe driver
+# for Windows) and MMCWIN for Windows NT 3.1-4.0 and 95/98/Me (x86, runs on 2000/XP too); no C runtime
 set -e
 cd "$(dirname "$0")"; O=${1:-cfg}; mkdir -p $O
 F="-Os -march=i386 -ffreestanding -fno-builtin -nostdlib -fno-stack-protector -mno-stack-arg-probe -fno-asynchronous-unwind-tables -Wall -DPP_EXE"
-for d in "PP_AHCI ahcicfg" "PP_IDE identcfg" "PP_NVME nvmecfg" "PP_MMC mmccfg"; do set -- $d
+for d in "PP_AHCI ahcicfg" "PP_IDE idecfg" "PP_NVME nvmecfg" "PP_MMC mmccfg"; do set -- $d
   res=
-  if [ "$1" = PP_NVME ]; then
+  if [ "$1" = PP_NVME ] && [ -f nvmeport.rc ]; then
     res="$O/nvmeport.res.o"
     i686-w64-mingw32-windres -DPP_EXE -O coff nvmeport.rc "$res"
   fi

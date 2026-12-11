@@ -593,7 +593,7 @@ NvmePnpDispatch(IN PDEVICE_OBJECT Device, IN PIRP Irp)
         PCM_RESOURCE_LIST raw = stack->Parameters.StartDevice.AllocatedResources;
         PCM_RESOURCE_LIST translated = stack->Parameters.StartDevice.AllocatedResourcesTranslated;
         ULONG count, rawInts = 0, trInts = 0, i;
-#ifdef NVMENT_DBG
+#ifdef NVMEWIN_DBG
         {
             ULONG c2 = 0, n2 = 0, k;
             if (translated != NULL && NvmeResourceListSize(translated, &c2, &n2) != 0) {
@@ -633,13 +633,22 @@ NvmePnpDispatch(IN PDEVICE_OBJECT Device, IN PIRP Irp)
         }
     }
     status = g_NvmeOrigPnp(Device, Irp);
-#ifdef NVMENT_DBG
+#ifdef NVMEWIN_DBG
     if (minor == IRP_MN_START_DEVICE) {
         ScsiDebugPrint(0, "RDC NVMe driver for Windows: start status %08X\n", status);
     }
 #endif
     if (minor == IRP_MN_REMOVE_DEVICE) NvmeFreePnpLists(Device);
     return status;
+}
+
+/* The interrupt of each start, for MSI-X / MSI (irqcapt.h) */
+#include "irqcapt.h"
+
+BOOLEAN
+NvmeIrqCaptTake(OUT PULONG Vector, OUT PULONG Irql)
+{
+    return IrqCaptTake(Vector, Irql);
 }
 
 /* After ScsiPortInitialize: ScsiPort's IRP_MJ_PNP entry gets a front end */
@@ -659,4 +668,14 @@ NvmeHookPnp(IN PVOID DriverObject)
     }
     g_NvmeOrigPnp = driver->MajorFunction[IRP_MJ_PNP];
     driver->MajorFunction[IRP_MJ_PNP] = NvmePnpDispatch;
+    IrqCaptHook(driver);                /* in front: the start's interrupt first */
+}
+
+/* PCI bus entries for loaders without NTDETECT (pcidesc.h) */
+#include "pcidesc.h"
+
+VOID
+NvmeDescribePciBuses(VOID)
+{
+    PciDescribeBuses();
 }

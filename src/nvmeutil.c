@@ -2,7 +2,7 @@
 // utils.c - Utility functions for the RDC NVMe driver for Windows
 //
 
-#include "nvment.h"
+#include "nvmewin.h"
 #include "nvmeutil.h"
 
 //
@@ -381,13 +381,13 @@ BOOLEAN ScsiParseSatCommand(
 
     // We only support PIO/UDMA Data-In protocol (read operations)
     if (protocol != SAT_PROTOCOL_PIO_DATA_IN && protocol != SAT_PROTOCOL_UDMA_DATA_IN && protocol != SAT_PROTOCOL_DEVICE_DIAGNOSTIC) {
-#ifdef NVMENT_DBG
+#ifdef NVMEWIN_DBG
         ScsiDebugPrint(0, "RDC NVMe driver for Windows: parse sat command unsupported protocol %02X\n", protocol);
 #endif
         return FALSE;
     }
 
-#ifdef NVMENT_DBG
+#ifdef NVMEWIN_DBG
     ScsiDebugPrint(0, "RDC NVMe driver for Windows: parse sat command %02X features %02X lbaMid %02X lbaHigh %02X\n", command, features, lbaMid, lbaHigh);
 #endif
     // Check if this is SMART READ DATA (0xB0 with feature 0xD0)
@@ -419,7 +419,7 @@ BOOLEAN ScsiParseSatCommand(
         return TRUE;
     }
 
-#ifdef NVMENT_DBG
+#ifdef NVMEWIN_DBG
     ScsiDebugPrint(0, "RDC NVMe driver for Windows: FAIL parse sat command %02X features %02X lbaMid %02X lbaHigh %02X\n", command, features, lbaMid, lbaHigh);
 #endif
     // Not a supported SMART read command
@@ -617,12 +617,12 @@ VOID NvmeToAtaIdentify(
     WRITE_USHORT(AtaIdentify->TotalAddressableSectors48 + 6, (USHORT)((totalSectors >> 48) & 0xFFFF));
 
     // Word 108-111: World Wide Name (WWN) - 64-bit identifier
-    // Set to "NVMENT\0\0" with word byte-swapping for ATA format
+    // Set to "NVMEWIN\0\0" with word byte-swapping for ATA format
     // In ATA, strings are stored with bytes swapped within each word
     {
         UCHAR wwn[8];
 
-        // Set up the WWN string "NVMENT\0\0"
+        // Set up the WWN string "NVMEWIN\0\0"
         wwn[0] = 'N'; wwn[1] = 'V'; wwn[2] = 'M'; wwn[3] = 'E';
         wwn[4] = '2'; wwn[5] = 'K'; wwn[6] = '\0'; wwn[7] = '\0';
 
@@ -655,7 +655,7 @@ UCHAR AllocatePrpListPage(IN PHW_DEVICE_EXTENSION DevExt)
         if ((DevExt->PrpListPageBitmap & (1 << i)) == 0) {
             // Found free page
             DevExt->PrpListPageBitmap |= (1 << i);
-#ifdef NVMENT_DBG_TOOMUCH
+#ifdef NVMEWIN_DBG_TOOMUCH
             ScsiDebugPrint(0, "RDC NVMe driver for Windows: Allocated PRP list page %d\n", i);
 #endif
 
@@ -669,7 +669,7 @@ UCHAR AllocatePrpListPage(IN PHW_DEVICE_EXTENSION DevExt)
         }
     }
 
-#ifdef NVMENT_DBG_TOOMUCH
+#ifdef NVMEWIN_DBG_TOOMUCH
     ScsiDebugPrint(0, "RDC NVMe driver for Windows: No free PRP list pages available\n");
 #endif
     return 0xFF;  // No pages available
@@ -683,7 +683,7 @@ VOID FreePrpListPage(IN PHW_DEVICE_EXTENSION DevExt, IN UCHAR pageIndex)
     if (pageIndex < DevExt->SgListPages) {
         DevExt->PrpListPageBitmap &= ~(1 << pageIndex);
         DevExt->CurrentPrpListPagesUsed--;
-#ifdef NVMENT_DBG_TOOMUCH
+#ifdef NVMEWIN_DBG_TOOMUCH
         ScsiDebugPrint(0, "RDC NVMe driver for Windows: Freed PRP list page %d\n", pageIndex);
 #endif
     }
@@ -740,10 +740,10 @@ BOOLEAN AllocateUncachedMemory(
 
     // Check if we have enough space
     if (alignedOffset + Size > DevExt->UncachedExtensionSize) {
-#ifdef NVMENT_DBG
+#ifdef NVMEWIN_DBG
         ScsiDebugPrint(0, "RDC NVMe driver for Windows: AllocateUncachedMemory - OUT OF MEMORY! Need %u bytes at offset %u, total %u\n",
                        Size, alignedOffset, DevExt->UncachedExtensionSize);
-        ScsiDebugPrint(0, "RDC NVMe driver for Windows: AllocateUncachedMemory - Increase UNCACHED_EXTENSION_SIZE in nvment.h!\n");
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: AllocateUncachedMemory - Increase UNCACHED_EXTENSION_SIZE in nvmewin.h!\n");
 #endif
         return FALSE;
     }
@@ -759,7 +759,7 @@ BOOLEAN AllocateUncachedMemory(
     // Update offset for next allocation
     DevExt->UncachedExtensionOffset = alignedOffset + Size;
 
-#ifdef NVMENT_DBG
+#ifdef NVMEWIN_DBG
     ScsiDebugPrint(0, "RDC NVMe driver for Windows: AllocateUncachedMemory - allocated %u bytes at offset %u (virt=%p phys=%08X%08X)\n",
                    Size, alignedOffset, *VirtualAddress,
                    (ULONG)(PhysicalAddress->QuadPart >> 32),
@@ -778,7 +778,7 @@ BOOLEAN IsNvmeDevice(UCHAR BaseClass, UCHAR SubClass, UCHAR ProgIf)
             ProgIf == PCI_PROGIF_NVME);
 }
 
-#if defined(NVMENT_NT31_COMPAT) || defined(NVMENT_W9X)
+#if defined(NVMEWIN_NT31_COMPAT) || defined(NVMEWIN_W9X)
 //
 // PCI configuration mechanism #1 through the x86 I/O ports.
 //
@@ -786,9 +786,16 @@ BOOLEAN IsNvmeDevice(UCHAR BaseClass, UCHAR SubClass, UCHAR ProgIf)
 #define PCI_CONFIG_DATA_PORT            0xCFC
 #define PCI_CONFIG_ENABLE               0x80000000UL
 
-#ifdef NVMENT_NT31_COMPAT
+#ifdef NVMEWIN_NT31_COMPAT
 static BOOLEAN g_PciProbed;
 static BOOLEAN g_PciViaPorts;
+
+// Called from DriverEntry: the NT 3.1 boot loader does not clear .bss
+VOID PciResetProbe(VOID)
+{
+    g_PciProbed = FALSE;
+    g_PciViaPorts = FALSE;
+}
 #endif
 
 static ULONG PciSelect(IN ULONG Bus, IN ULONG Slot, IN ULONG Offset)
@@ -800,7 +807,7 @@ static ULONG PciSelect(IN ULONG Bus, IN ULONG Slot, IN ULONG Offset)
     address = PCI_CONFIG_ENABLE | ((Bus & 0xFF) << 16) |
               ((ULONG)slot.u.bits.DeviceNumber << 11) |
               ((ULONG)slot.u.bits.FunctionNumber << 8) | (Offset & 0xFC);
-#ifdef NVMENT_W9X
+#ifdef NVMEWIN_W9X
     address |= (Offset & 0xF00) << 16;
 #endif
     ScsiPortWritePortUlong((PULONG)PCI_CONFIG_ADDRESS_PORT, address);
@@ -818,7 +825,7 @@ enum {
     PciDsnUnavailable, PciDsnPresent
 };
 
-#ifdef NVMENT_W9X
+#ifdef NVMEWIN_W9X
 // Caller holds the CF8/CFC selector with interrupts masked.
 static ULONG NvmeReadPciPortDword(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Offset)
 {
@@ -831,7 +838,7 @@ static ULONG NvmeReadPciIdentityDword(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG O
                                      IN ULONG ConfigLength)
 {
     if (DevExt->VmdChildCfg != NULL) return ReadPciConfigDword(DevExt, Offset);
-#ifdef NVMENT_W9X
+#ifdef NVMEWIN_W9X
     (VOID)ConfigLength;
     return NvmeReadPciPortDword(DevExt, Offset);
 #else
@@ -844,7 +851,7 @@ static BOOLEAN NvmeReadPciExtendedDword(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG
                                        IN ULONG ConfigLength, OUT PULONG Value)
 {
     if (DevExt->VmdChildCfg == NULL) {
-#ifdef NVMENT_W9X
+#ifdef NVMEWIN_W9X
         ULONG address = PciSelect(DevExt->BusNumber, DevExt->SlotNumber, Offset);
 
         // Extended offsets use reserved selector bits on legacy chipsets.
@@ -865,7 +872,7 @@ static UCHAR NvmeReadPciDsn(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Id,
     ULONG offset = 0x100;
     ULONG header, remaining = 64;
 
-#ifndef NVMENT_W9X
+#ifndef NVMEWIN_W9X
     if (DevExt->VmdChildCfg == NULL && ConfigLength == 0x100) return PciDsnUnavailable;
 #endif
 
@@ -908,7 +915,7 @@ static BOOLEAN NvmePciIdentity(IN PHW_DEVICE_EXTENSION DevExt, IN BOOLEAN Save)
         DevExt->HpPciDsnState = PciDsnUnavailable;
         DevExt->HpPciSerial = 0;
     }
-#ifndef NVMENT_W9X
+#ifndef NVMEWIN_W9X
     if (DevExt->VmdChildCfg == NULL) {
         ULONG requested = sizeof(DevExt->HpPciConfig);
         if (!Save && DevExt->HpPciDsnState == PciDsnUnavailable) {
@@ -959,7 +966,7 @@ static USHORT NvmeFencedCommand(IN USHORT Command)
     return (USHORT)((Command & ~PCI_ENABLE_BUS_MASTER) | PCI_INTERRUPT_DISABLE);
 }
 
-#ifdef NVMENT_W9X
+#ifdef NVMEWIN_W9X
 enum {
     PciPortRead, PciPortWrite, PciPortFence, PciPortSaveIdentity, PciPortCheckIdentity
 };
@@ -1060,13 +1067,13 @@ BOOLEAN NvmeProbeRecoveryPci(IN PHW_DEVICE_EXTENSION DevExt)
 
 VOID NvmeSavePciIdentity(IN PHW_DEVICE_EXTENSION DevExt)
 {
-#ifdef NVMENT_W9X
+#ifdef NVMEWIN_W9X
     if (DevExt->HpPciViaPorts) {
         NvmeAccessPciPorts(DevExt, 0, 0, PciPortSaveIdentity, 0);
     } else
 #endif
     {
-#ifdef NVMENT_W9X
+#ifdef NVMEWIN_W9X
         if (DevExt->VmdChildCfg == NULL) return;
 #endif
         NvmePciIdentity(DevExt, TRUE);
@@ -1080,7 +1087,7 @@ VOID NvmeSavePciIdentity(IN PHW_DEVICE_EXTENSION DevExt)
 
 BOOLEAN NvmePciIdentityMatches(IN PHW_DEVICE_EXTENSION DevExt)
 {
-#ifdef NVMENT_W9X
+#ifdef NVMEWIN_W9X
     if (DevExt->HpPciViaPorts) {
         return (BOOLEAN)NvmeAccessPciPorts(DevExt, 0, 0, PciPortCheckIdentity, 0);
     }
@@ -1094,7 +1101,7 @@ BOOLEAN NvmeFencePci(IN PHW_DEVICE_EXTENSION DevExt)
     USHORT command;
 
     if (!NVME_RECOVERY_PCI(DevExt)) return FALSE;
-#ifdef NVMENT_W9X
+#ifdef NVMEWIN_W9X
     if (DevExt->HpPciViaPorts) {
         return (BOOLEAN)NvmeAccessPciPorts(DevExt, PCI_COMMAND_OFFSET, sizeof(USHORT), PciPortFence, 0);
     }
@@ -1112,7 +1119,7 @@ BOOLEAN NvmeFencePci(IN PHW_DEVICE_EXTENSION DevExt)
 //
 VOID PciProbeAccess(IN PHW_DEVICE_EXTENSION DevExt)
 {
-#ifdef NVMENT_NT31_COMPAT
+#ifdef NVMEWIN_NT31_COMPAT
     ULONG id;
     ULONG save;
 
@@ -1133,7 +1140,7 @@ VOID PciProbeAccess(IN PHW_DEVICE_EXTENSION DevExt)
     }
     ScsiPortWritePortUlong((PULONG)PCI_CONFIG_ADDRESS_PORT, save);
 
-#ifdef NVMENT_DBG
+#ifdef NVMEWIN_DBG
     ScsiDebugPrint(0, "RDC NVMe driver for Windows: PCI: no HAL config access, mechanism #1 %s\n",
                    g_PciViaPorts ? "used" : "not found");
 #endif
@@ -1148,7 +1155,7 @@ VOID PciProbeAccess(IN PHW_DEVICE_EXTENSION DevExt)
 //
 ULONG GetPciConfig(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Bus, IN ULONG Slot, OUT PVOID Buffer, IN ULONG Length)
 {
-#ifdef NVMENT_NT31_COMPAT
+#ifdef NVMEWIN_NT31_COMPAT
     if (g_PciViaPorts) {
         PULONG dw = (PULONG)Buffer;
         ULONG i;
@@ -1198,7 +1205,7 @@ USHORT ReadPciConfigWord(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Offset)
         ULONG v = ScsiPortReadRegisterUlong((PULONG)(DevExt->VmdChildCfg + (Offset & ~3UL)));
         return (USHORT)(v >> ((Offset & 2) * 8));
     }
-#ifdef NVMENT_W9X
+#ifdef NVMEWIN_W9X
     if (DevExt->HpPciViaPorts) {
         return (USHORT)NvmeAccessPciPorts(DevExt, Offset, sizeof(USHORT), PciPortRead, 0);
     }
@@ -1220,7 +1227,7 @@ ULONG ReadPciConfigDword(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Offset)
         ULONG v = ScsiPortReadRegisterUlong((PULONG)(DevExt->VmdChildCfg + (Offset & ~3UL)));
         return v;
     }
-#ifdef NVMENT_W9X
+#ifdef NVMEWIN_W9X
     if (DevExt->HpPciViaPorts) {
         return NvmeAccessPciPorts(DevExt, Offset, sizeof(ULONG), PciPortRead, 0);
     }
@@ -1249,11 +1256,11 @@ VOID WritePciConfigWord(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Offset, IN USHO
         ScsiPortWriteRegisterUlong(p, v);
         return;
     }
-#ifdef NVMENT_NT31_COMPAT
+#ifdef NVMEWIN_NT31_COMPAT
     PciSelect(DevExt->BusNumber, DevExt->SlotNumber, Offset);
     ScsiPortWritePortUshort((PUSHORT)(PCI_CONFIG_DATA_PORT + (Offset & 2)), Value);
 #else
-#ifdef NVMENT_W9X
+#ifdef NVMEWIN_W9X
     if (DevExt->HpPciViaPorts) {
         NvmeAccessPciPorts(DevExt, Offset, sizeof(USHORT), PciPortWrite, Value);
         return;
@@ -1282,11 +1289,11 @@ VOID WritePciConfigDword(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Offset, IN ULO
         ScsiPortWriteRegisterUlong((PULONG)(DevExt->VmdChildCfg + (Offset & ~3UL)), Value);
         return;
     }
-#ifdef NVMENT_NT31_COMPAT
+#ifdef NVMEWIN_NT31_COMPAT
     PciSelect(DevExt->BusNumber, DevExt->SlotNumber, Offset);
     ScsiPortWritePortUlong((PULONG)PCI_CONFIG_DATA_PORT, Value);
 #else
-#ifdef NVMENT_W9X
+#ifdef NVMEWIN_W9X
     if (DevExt->HpPciViaPorts) {
         NvmeAccessPciPorts(DevExt, Offset, sizeof(ULONG), PciPortWrite, Value);
         return;
@@ -1426,9 +1433,10 @@ ULONG log2(ULONG n)
 }
 
 //
-// "NVMENT  " IOCTL signature; "NVME2KDB" (nvme2k tools) is accepted too
+// "NVMEWIN " IOCTL signature; "NVMENT  " (before the rename) and "NVME2KDB"
+// (nvme2k tools) are accepted too
 //
 BOOLEAN NvmeIsOwnSignature(IN PUCHAR Signature)
 {
-    return (BOOLEAN)(memcmp(Signature, "NVMENT  ", 8) == 0 || memcmp(Signature, "NVME2KDB", 8) == 0);
+    return (BOOLEAN)(memcmp(Signature, "NVMEWIN ", 8) == 0 || memcmp(Signature, "NVMENT  ", 8) == 0 || memcmp(Signature, "NVME2KDB", 8) == 0);
 }

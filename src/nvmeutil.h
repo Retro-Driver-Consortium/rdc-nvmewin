@@ -5,7 +5,7 @@
 #ifndef _NVMEUTIL_H_
 #define _NVMEUTIL_H_
 
-// Forward declare to avoid circular dependency if nvment.h includes utils.h first
+// Forward declare to avoid circular dependency if nvmewin.h includes utils.h first
 struct _NVME_SMART_INFO;
 struct _ATA_SMART_DATA;
 

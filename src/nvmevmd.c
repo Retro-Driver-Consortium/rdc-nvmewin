@@ -21,14 +21,14 @@
  * whole domain is assigned again, the same way every time: buses in
  * depth-first order from the first bus, BARs upwards from MEMBAR1, bridge
  * windows 1 MB aligned.
- * The domain itself: vmdcore.h (shared with AHCINT).
+ * The domain itself: vmdcore.h (shared with AHCIWIN).
  * After Linux drivers/pci/controller/vmd.c.
  */
 
 #define VMD_CORE_IMPLEMENTATION
-#include "nvment.h"
+#include "nvmewin.h"
 
-#ifdef NVMENT_W9X
+#ifdef NVMEWIN_W9X
 PVOID __cdecl NvmeMapPhysToLinear(ULONG PhysAddr, ULONG nBytes, ULONG Flags);
 #endif
 
@@ -44,7 +44,7 @@ static PVOID
 NvmeVmdMap(IN PVOID Context, IN ULONGLONG Phys, IN ULONG Length)
 {
     PHW_DEVICE_EXTENSION DevExt = (PHW_DEVICE_EXTENSION)Context;
-#ifdef NVMENT_W9X
+#ifdef NVMEWIN_W9X
     PVOID va;
     (VOID)DevExt;
     if ((Phys >> 32) != 0) return NULL;
@@ -56,7 +56,7 @@ NvmeVmdMap(IN PVOID Context, IN ULONGLONG Phys, IN ULONG Length)
     if ((Phys >> 32) != 0) return NULL;
 #endif
     pa.QuadPart = (LONGLONG)Phys;
-#ifdef NVMENT_DBG
+#ifdef NVMEWIN_DBG
     {
         PVOID va = ScsiPortGetDeviceBase((PVOID)DevExt, DevExt->VmdMapType, DevExt->VmdMapBus, pa, Length, FALSE);
         ScsiDebugPrint(0, "RDC NVMe driver for Windows: VMD map %08X+%X type %u bus %u -> %p\n", (ULONG)Phys, Length,
@@ -139,20 +139,20 @@ NvmeVmdAttach(IN PHW_DEVICE_EXTENSION DevExt, IN OUT PPORT_CONFIGURATION_INFORMA
     d->HostWrite = NvmeVmdHostWrite;
     d->Match = NvmeVmdMatch;
     if (!VmdOpen(d, *(PUSHORT)&VmdConfig[PCI_VENDOR_ID_OFFSET], *(PUSHORT)&VmdConfig[PCI_DEVICE_ID_OFFSET])) {
-#ifdef NVMENT_DBG
+#ifdef NVMEWIN_DBG
         ScsiDebugPrint(0, "RDC NVMe driver for Windows: VMD %04X: BARs not assigned or not mapped\n",
                        *(PUSHORT)&VmdConfig[PCI_DEVICE_ID_OFFSET]);
 #endif
         return FALSE;
     }
-#ifdef NVMENT_DBG
+#ifdef NVMEWIN_DBG
     ScsiDebugPrint(0, "RDC NVMe driver for Windows: VMD %04X at bus %u slot %u: CFGBAR %08X%08X (%u buses from %u), MEMBAR1 %08X%08X+%08X\n",
                    *(PUSHORT)&VmdConfig[PCI_DEVICE_ID_OFFSET], Bus, Slot,
                    (ULONG)(d->CfgPhys >> 32), (ULONG)d->CfgPhys, d->BusCount, d->BusStart,
                    (ULONG)(d->Mem1Phys >> 32), (ULONG)d->Mem1Phys, (ULONG)d->Mem1Length);
 #endif
     if (!VmdFindFunction(d, Child, &childBus, &childDevFn, &count, &assigned)) {
-#ifdef NVMENT_DBG
+#ifdef NVMEWIN_DBG
         ScsiDebugPrint(0, "RDC NVMe driver for Windows: VMD: no NVMe #%u in the domain (%u found)\n", Child, count);
 #endif
         return FALSE;
@@ -172,7 +172,7 @@ NvmeVmdAttach(IN PHW_DEVICE_EXTENSION DevExt, IN OUT PPORT_CONFIGURATION_INFORMA
        message interrupt (MSISupported in the INF) stays in ConfigInfo, as
        ScsiPort there fails a PCI adapter it can connect no interrupt for;
        it never fires, as the controllers' MSI-X stays off. */
-#if !defined(NVMENT_W9X) && (_WIN32_WINNT >= 0x500)
+#if !defined(NVMEWIN_W9X) && (_WIN32_WINNT >= 0x500)
     if (!g_NvmeNt6)
 #endif
     {
@@ -183,7 +183,7 @@ NvmeVmdAttach(IN PHW_DEVICE_EXTENSION DevExt, IN OUT PPORT_CONFIGURATION_INFORMA
     DevExt->VendorId = (USHORT)VmdCfgRead(cfg, 0);
     DevExt->DeviceId = (USHORT)(VmdCfgRead(cfg, 0) >> 16);
     DevExt->RevisionId = (UCHAR)VmdCfgRead(cfg, 8);
-#ifdef NVMENT_DBG
+#ifdef NVMEWIN_DBG
     ScsiDebugPrint(0, "RDC NVMe driver for Windows: VMD %s: NVMe #%u of %u at %02X:%02X.%u, %04X:%04X, BAR0 %08X%08X+%X\n",
                    assigned ? "domain assigned" : "set-up kept", Child, count, childBus, childDevFn >> 3,
                    childDevFn & 7, DevExt->VendorId, DevExt->DeviceId, (ULONG)(bar0 >> 32), (ULONG)bar0, length);
@@ -280,7 +280,7 @@ NvmeRemapAttach(IN PHW_DEVICE_EXTENSION DevExt, IN OUT PPORT_CONFIGURATION_INFOR
     DevExt->RemapNoConfig = TRUE;
     DevExt->VendorId = *(PUSHORT)&PciConfig[PCI_VENDOR_ID_OFFSET];
     DevExt->DeviceId = *(PUSHORT)&PciConfig[PCI_DEVICE_ID_OFFSET];
-#ifdef NVMENT_DBG
+#ifdef NVMEWIN_DBG
     ScsiDebugPrint(0, "RDC NVMe driver for Windows: RST remapped NVMe #%u (device %u) in the AHCI BAR %08X at bus %u slot %u\n",
                    Child, i, abar, Bus, Slot);
 #endif

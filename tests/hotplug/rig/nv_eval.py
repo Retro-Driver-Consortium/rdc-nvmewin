@@ -23,7 +23,7 @@ class Leg:
         if self.family == "legacy":
             return {"SYS": "NT/floppy/nvmewin.sys"}
         if self.family == "9x":
-            return {"SYS": "9X/NVMEW9X.MPD", "VSD": "9X/NVMEWVSD.VXD"}
+            return {"SYS": "9X/NVMEWIN.MPD", "VSD": "9X/NVMEWVSD.VXD"}
         return {"SYS": f"2KXP/{self.arch}/nvmewin.sys"}
 
     @property
@@ -105,7 +105,7 @@ def checks(leg, serial, events, hashes, *, restored=False):
         if leg.family != "legacy":
             exact(f"{label}-name", markers(serial, phase, "NAME"), NAME)
         exact(f"{label}-binding", [s.lower() for s in markers(serial, phase, "BIND")],
-              "nvmew9x.mpd" if leg.family == "9x" else "nvmewin")
+              "nvmewin.mpd" if leg.family == "9x" else "nvmewin")
         versions = markers(serial, phase, "REGVER")
         if leg.family == "9x" and not versions:
             inf = markers(serial, phase, "INFVER")

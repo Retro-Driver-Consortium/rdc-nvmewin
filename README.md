@@ -2,15 +2,15 @@
 
 The **RDC NVMe driver for Windows** is a SCSI miniport driver for NVMe SSDs. It lets Windows 95, 98 and Me, Windows NT 3.1, 3.50, 3.51 and 4.0, and Windows 2000, XP, Server 2003, Vista and 7 (x86 and x64, also Alpha AXP) install on, boot from and use NVMe drives — a storage interface that did not exist when these systems were written.
 
-> **NVMENT, the predecessor to the RDC NVMe driver for Windows, was based on [nvme2k](https://github.com/techomancer/nvme2k) by DominBear (Dominik Behr).** The current driver continues that work with the source layout of its sibling drivers AHCINT, IDENT and MMCSDNT, a Windows 9x build and the additions listed in the [version history](#version-history). The original copyright and the 3-Clause BSD license are kept.
+> **NVMEWIN, the predecessor to the RDC NVMe driver for Windows, was based on [nvme2k](https://github.com/techomancer/nvme2k) by DominBear (Dominik Behr).** The current driver continues that work with the source layout of its sibling drivers AHCINT, IDENT and MMCSDNT, a Windows 9x build and the additions listed in the [version history](#version-history). The original copyright and the 3-Clause BSD license are kept.
 
 | | |
 |---|---|
-| **Version** | 3.4 |
+| **Version** | 3.5 |
 | **Operating systems** | Windows 95 (beta) / 98 / Me · Windows NT 3.1 / 3.50 / 3.51 / 4.0 · Windows 2000 / XP / Server 2003 (x86, Alpha) · Windows XP x64 / Server 2003 x64 · Windows Vista / 7 (x86, see test coverage below) |
 | **Hardware** | NVMe controllers (PCI class code `01-08-02`), NVMe 1.0 and later, up to 32 per system; also NVMe controllers behind an Intel VMD and, on NT 3.1–4.0, NVMe controllers that Intel RST remaps into the AHCI function |
 | **Devices** | Up to 32 namespaces per controller, each a disk (512, 1024, 2048 and 4096-byte LBA formats) |
-| **Binaries** | `NVMEW9X.MPD` (Windows 9x/Me) · `NVMEWVSD.VXD` (Windows 98 SE / Me / 95: large requests) · `nvmewin.sys` (NT 3.1–4.0) · `nvmewin.sys` (2000/XP/2003, x86 and x64) · `nvmecfg.exe` (port program, NT 3.1–4.0 and 9x/Me) |
+| **Binaries** | `NVMEWIN.MPD` (Windows 9x/Me) · `NVMEWVSD.VXD` (Windows 98 SE / Me / 95: large requests) · `nvmewin.sys` (NT 3.1–4.0) · `nvmewin.sys` (2000/XP/2003, x86 and x64) · `nvmecfg.exe` (port program, NT 3.1–4.0 and 9x/Me) |
 | **License** | 3-Clause BSD, `NVMEWVSD.VXD` included — see [License](#license) |
 
 ## Highlights
@@ -28,20 +28,21 @@ The **RDC NVMe driver for Windows** is a SCSI miniport driver for NVMe SSDs. It 
 
 ## Quick start
 
-The 3.4 binaries and setup files are in [releases/rdc-nvmewin-3.4](releases/rdc-nvmewin-3.4/). For the shipped 3.3 binaries, see the [3.3 archive](releases/rdc-nvmewin-3.3/). The release ships without a catalog (.cat).
+The 3.5 binaries and setup files are in [releases/rdc-nvmewin-3.5](releases/rdc-nvmewin-3.5/). For the shipped 3.4 and 3.3 binaries, see the [3.4](releases/rdc-nvmewin-3.4/) and [3.3](releases/rdc-nvmewin-3.3/) archives. The release ships without a catalog (.cat).
 
 | System | Files | How |
 |---|---|---|
-| Windows 95 / 98 / Me | `releases\rdc-nvmewin-3.4\9X` | [Installing on Windows 95 / 98 / Me](#windows-95--98--me) |
-| Windows NT 3.1 – 4.0 | `releases\rdc-nvmewin-3.4\NT\floppy` | [Installing on Windows NT](#windows-nt-31--350--351--nt-40) |
-| Windows 2000 / XP / 2003, installed | `releases\rdc-nvmewin-3.4\2KXP` (Have Disk) | [GUI-mode setup](#gui-mode-setup-windows-2000xpxp-x64server-2003) |
-| Windows 2000 / XP / 2003, new installation | `releases\rdc-nvmewin-3.4\2KXP\floppy_i386` or `floppy_amd64` (F6) | [Text-mode (F6) setup](#text-mode-f6-setup--windows-2000xpxp-x64server-2003) |
+| Windows 95 / 98 / Me | `releases\rdc-nvmewin-3.5\WIN9X` | [Installing on Windows 95 / 98 / Me](#windows-95--98--me) |
+| Windows NT 3.1 – 4.0 | `releases\rdc-nvmewin-3.5\NT\floppy` | [Installing on Windows NT](#windows-nt-31--350--351--nt-40) |
+| Windows 2000 / XP / 2003, installed | `releases\rdc-nvmewin-3.5\2KXP` (Have Disk) | [GUI-mode setup](#gui-mode-setup-windows-2000xpxp-x64server-2003) |
+| Windows 2000 / XP / 2003, new installation | `releases\rdc-nvmewin-3.5\2KXP\floppy_i386` or `floppy_amd64` (F6) | [Text-mode (F6) setup](#text-mode-f6-setup--windows-2000xpxp-x64server-2003) |
+| Windows Vista / 7 | `releases\rdc-nvmewin-3.5\VISTA7` (Have Disk) | [Windows Vista / 7 and later](#windows-vista--7-and-later) |
 
 ## Contents
 
 - [Overview](#overview) · [Features](#features) · [Architecture](#architecture) · [Feature matrix by target](#feature-matrix-by-target) · [Known Limitations](#known-limitations)
 - [Building from source](#building-from-source) · [Installation](#installation) · [Configuration](#configuration) · [Debugging](#debugging) · [Technical Notes](#technical-notes)
-- [Version history](#version-history) · [Related drivers](#related-drivers) · [License](#license)
+- [Performance](#performance) · [Version history](#version-history) · [Related drivers](#related-drivers) · [License](#license)
 
 ## Overview
 
@@ -90,7 +91,7 @@ It seemed like a good idea at first.
   - Both run in Fast Polling: the VMD routes only MSI/MSI-X, a remapped controller shares the AHCI interrupt
 
 - **Multi-target support from one source tree**
-  - Windows 95 / 98 / Me (x86) — `SCSIPORT.PDR` miniport (`NVMEW9X.MPD`)
+  - Windows 95 / 98 / Me (x86) — `SCSIPORT.PDR` miniport (`NVMEWIN.MPD`)
   - Windows NT 3.1 / 3.50 / 3.51 / NT 4.0 (x86) — `nvmewin.sys` (one binary for all four)
   - Windows 2000 / XP / Server 2003 (x86, Alpha) and Windows XP x64 / Server 2003 x64 (amd64) — `nvmewin.sys`
 
@@ -105,7 +106,7 @@ It seemed like a good idea at first.
                ↓                                       ↓
           SCSIPORT.PDR                            ScsiPort.sys
                ↓                                       ↓
-          NVMEW9X.MPD                            nvmewin.sys
+          NVMEWIN.MPD                            nvmewin.sys
       (SCSI miniport driver)                 (SCSI miniport driver)
                ↓                                       ↓
                └──── NVMe controller (PCI, 01-08-02) ──┘
@@ -123,13 +124,13 @@ It seemed like a good idea at first.
 | `src\nvmesatl.c` | SCSI translation, sense data, MODE/LOG SENSE, UNMAP, VERIFY, SMART and the IOCTLs |
 | `src\nvmeutil.c`, `src\nvmeutil.h` | Helpers: PCI access, argument parsing, SMART/log page translation, signatures |
 | `src\nvmepdo.c` | 2000/XP/x64 only: `IRP_MJ_DEVICE_CONTROL` front end that passes the SMART requests of `disk.sys` and `IOCTL_ATA_PASS_THROUGH` / `IOCTL_IDE_PASS_THROUGH` on a disk on to the miniport (see [Windows 2000/XP/x64 specifics](#windows-2000xpx64-specifics)) |
-| `src\nvment.h`, `src\nvme.h`, `src\scsiext.h` | Driver structures and limits, NVMe definitions, SCSI additions |
-| `src\nvment.rc` | Version resource (`nvmewin.sys` / `NVMEW9X.MPD`) |
+| `src\nvmewin.h`, `src\nvme.h`, `src\scsiext.h` | Driver structures and limits, NVMe definitions, SCSI additions |
+| `src\nvmewin.rc` | Version resource (`nvmewin.sys` / `NVMEWIN.MPD`) |
 | `src\2KXP`, `src\NT`, `src\9X` | Build files per target |
 | `src\9X\vsd`, `tests\vsd` | `NVMEWVSD.VXD`, the IOS layer for large requests on 98 SE / Me / 95, its build and checks, and the host test of its list code (BSD-3-Clause like the rest, from xHCI98; see [Large requests on Windows 98 SE, Me and 95](#large-requests-on-windows-98-se-me-and-95)) |
 | `src\nvmever.h` | The version number (version resource and the stamp of `NVMEWVSD.VXD`) |
 | `tools\portpage.c`, `tools\mkpp.sh` | The Device Manager page `nvmewpp.dll` for 2000/XP/x64 (see [Device Manager page](#device-manager-page)); the same source builds the page of AHCINT, IDENT, MMCSDNT and the RDC NVMe driver for Windows |
-| `releases\` | Original 3.3 release and 3.4 release media |
+| `releases\` | Original 3.3 and 3.4 releases and the 3.5 release media |
 | `tools\trimnt.c` | TRIM of a volume's free space (all four sibling drivers) |
 
 ## Feature matrix by target
@@ -137,8 +138,8 @@ It seemed like a good idea at first.
 | | 95/98/Me (x86) | NT 3.1/3.50/3.51/4.0 (x86) | 2000/XP/2003 (x86, Alpha) and XP x64/2003 x64 (amd64) |
 |---|---|---|---|
 | Build folder (sources are shared in `src\`) | `src\9X` | `src\NT` | `src\2KXP` |
-| Target define | `NVMENT_W9X`, `_WIN32_WINNT=0x400` | `_WIN32_WINNT=0x400` (NT 3.1 support built in) | `_WIN32_WINNT=0x500` |
-| Driver binary | `NVMEW9X.MPD` | `nvmewin.sys` | `nvmewin.sys` |
+| Target define | `NVMEWIN_W9X`, `_WIN32_WINNT=0x400` | `_WIN32_WINNT=0x400` (NT 3.1 support built in) | `_WIN32_WINNT=0x500` |
+| Driver binary | `NVMEWIN.MPD` | `nvmewin.sys` | `nvmewin.sys` |
 | I/O model | Interrupt on the device node's line; Fast Polling with `IRQ=0` | Interrupt on NT 3.50–4.0; NT 3.1 Fast Polling unless `IRQ=1`; Fast Polling with `IRQ=0` | Interrupt on the PnP-assigned line; Fast Polling in the dump stack and with `IRQ=0` |
 | Requests in flight per namespace | One | Many (tagged queuing) | Many (tagged queuing) |
 | Controller discovery | Bus:slot from `SCSIPORT.PDR`, then a bus scan (claim table for several controllers) | ScsiPort (NT 3.50+), own scan through ports `CF8h`/`CFCh` on NT 3.1 | PnP resources |
@@ -147,7 +148,7 @@ It seemed like a good idea at first.
 | Memory above 4 GB | Not used by 9x | Not used by NT 3.1–4.0 | 64-bit PRP addresses |
 | Power management | `HwAdapterState`; power IOCTL | Shutdown notification; power IOCTL | `HwAdapterControl` stop/restart, hibernation, crash dump; power IOCTL |
 | UNMAP, TRIM mode, LOG SENSE, SMART | Yes | Yes | Yes |
-| Debug output (`NVMENT_DBG` builds) | `ScsiDebugPrint` | `ScsiDebugPrint` | `ScsiDebugPrint` |
+| Debug output (`NVMEWIN_DBG` builds) | `ScsiDebugPrint` | `ScsiDebugPrint` | `ScsiDebugPrint` |
 
 ## Known Limitations
 
@@ -166,48 +167,60 @@ It seemed like a good idea at first.
 - Windows before 7 sends no TRIM: deallocation happens through UNMAP pass-through or `trimnt` only
 - The historical 3.2 APST tests used QEMU patched to report APST. `APST=0` turns it off
 - Namespaces of 2 TB and more: Windows 9x, NT 3.1–4.0, 2000 and XP x86 address at most the first 2 TB; XP x64 and Server 2003 SP1 and later see the whole namespace. See [Namespaces of 2 TB and more](#namespaces-of-2-tb-and-more)
-- QUERY_INFO reports the NSID, block size and size of the first eight namespaces only (the `NVMENT_INFO` layout is unchanged)
+- QUERY_INFO reports the NSID, block size and size of the first eight namespaces only (the `NVMEWIN_INFO` layout is unchanged)
 - Tested primarily in virtual machines (QEMU); nvme2k was also tested on Windows 2000 RC2 on Alpha. Reports from real hardware are welcome
 
 ## Building from source
 
-The 3.4 binaries are in `releases/rdc-nvmewin-3.4`. When building from source, use the output paths in the [3.4 release file list](releases/rdc-nvmewin-3.4/README.txt).
+The 3.5 binaries are in `releases/rdc-nvmewin-3.5`. When building from source, use the output paths in the [3.5 release file list](releases/rdc-nvmewin-3.5/README.txt).
 
 <details>
-<summary>Release 3.4 file sizes and SHA-256 hashes</summary>
+<summary>Release 3.5 file sizes and SHA-256 hashes</summary>
 
 | Path | Bytes | SHA-256 |
 |---|---:|---|
-| `2KXP/amd64/nvmewin.sys` | 73008 | `b26c878b48fe80a3d42fe011ba17d1d8198ee5c1849b618f67946ed83f9060b3` |
-| `2KXP/amd64/nvmewpp.dll` | 30490 | `6b3403d240c0c0a2a1c672b89d14f97aea1a1aae755924258da1b1d18e78e887` |
+| `2KXP/ages2001test.cer` | 854 | `90676ede6a4fc322b9841e77b2a0b683647d1fffd2b9f3347b0131a382cedae4` |
+| `2KXP/amd64/nvmewin.sys` | 93744 | `b518883c4b89307f50cd453153188aeac2f01067afa12b3a082d7427f9457d73` |
+| `2KXP/amd64/nvmewpp.dll` | 29871 | `e4f2e5a814aa2b00b3c23600d0920eb37cc04dcf255c85a8a4d981d54f4293b9` |
+| `2KXP/amd64/rdbench.exe` | 44032 | `a757e081fcac29d1d1cfe93ce71d7f7efa537dc51b418a6961d4fb22d95c5e28` |
 | `2KXP/floppy_amd64/disk1` | 0 | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` |
-| `2KXP/floppy_amd64/nvmewin.inf` | 6438 | `4bab3a3d3ec79eb145ce6fd9a46f6135f88a0c13ddfb1344ecc5caa9d3d18a17` |
-| `2KXP/floppy_amd64/nvmewin.sys` | 73008 | `b26c878b48fe80a3d42fe011ba17d1d8198ee5c1849b618f67946ed83f9060b3` |
-| `2KXP/floppy_amd64/nvmewpp.dll` | 30490 | `6b3403d240c0c0a2a1c672b89d14f97aea1a1aae755924258da1b1d18e78e887` |
+| `2KXP/floppy_amd64/nvmewin.inf` | 6438 | `ed2e783199394ebab74d33ca3f4087ea284248d3fe5069952ea1fd735d2117ed` |
+| `2KXP/floppy_amd64/nvmewin.sys` | 93744 | `b518883c4b89307f50cd453153188aeac2f01067afa12b3a082d7427f9457d73` |
+| `2KXP/floppy_amd64/nvmewpp.dll` | 29871 | `e4f2e5a814aa2b00b3c23600d0920eb37cc04dcf255c85a8a4d981d54f4293b9` |
 | `2KXP/floppy_amd64/txtsetup.oem` | 2681 | `563afa741c8903bbffd25f9820045596bc093c2bf5f0abf6a41323d442d1ecf6` |
 | `2KXP/floppy_i386/disk1` | 0 | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` |
-| `2KXP/floppy_i386/nvmewin.inf` | 6438 | `4bab3a3d3ec79eb145ce6fd9a46f6135f88a0c13ddfb1344ecc5caa9d3d18a17` |
-| `2KXP/floppy_i386/nvmewin.sys` | 58880 | `003259e82e8712c2ed142c7dbe262ca72ef5665bae0f0ed1567ba7d15804c698` |
-| `2KXP/floppy_i386/nvmewpp.dll` | 30450 | `278bf74b08b255f28427857f44fb4f3d5963bad8ec337f99e86e2c247f9145c1` |
+| `2KXP/floppy_i386/nvmewin.inf` | 6438 | `ed2e783199394ebab74d33ca3f4087ea284248d3fe5069952ea1fd735d2117ed` |
+| `2KXP/floppy_i386/nvmewin.sys` | 95232 | `09ab6ae34f3b1cceb30d57ffd3ad036509dc57c0f4c1850e68ddcd882462261f` |
+| `2KXP/floppy_i386/nvmewpp.dll` | 29831 | `8363715f47033811e3c378a4c29e45a298954287a8f823e487bfcf07355d60e8` |
 | `2KXP/floppy_i386/txtsetup.oem` | 2681 | `563afa741c8903bbffd25f9820045596bc093c2bf5f0abf6a41323d442d1ecf6` |
-| `2KXP/i386/nvmewin.sys` | 58880 | `003259e82e8712c2ed142c7dbe262ca72ef5665bae0f0ed1567ba7d15804c698` |
-| `2KXP/i386/nvmewpp.dll` | 30450 | `278bf74b08b255f28427857f44fb4f3d5963bad8ec337f99e86e2c247f9145c1` |
-| `2KXP/nvmewin.inf` | 6594 | `6340400734e4ad9e342c651de6c7c2a53c6f92dd97cc2446bd57836dae82f1c4` |
-| `2KXP/nvmewin.sys` | 58880 | `003259e82e8712c2ed142c7dbe262ca72ef5665bae0f0ed1567ba7d15804c698` |
-| `2KXP/nvmewpp.dll` | 30450 | `278bf74b08b255f28427857f44fb4f3d5963bad8ec337f99e86e2c247f9145c1` |
-| `2KXP/rdc-nvmewin-sha1-test-20000101-to-20391231.cer` | 918 | `d097c7f5897696d001d37e2a3c30d6b154746fc7f701faa0934b9b7e37e62ffb` |
-| `9X/nvmecfg.exe` | 29853 | `6b93c6a5592c2294f244a262538d41395c5b110d34b884e8f036976d9d77bfc2` |
-| `9X/nvmew9x.inf` | 1996 | `1d0ccae28e20693feb7ef4542f734770b447ca19ecdd2156ec09b4493f5b49ba` |
-| `9X/NVMEW9X.MPD` | 92672 | `34d902efe5191add355b7851b5d2098d07ec9326259ce00c28e1991fe6828683` |
-| `9X/NVMEWVSD.VXD` | 6915 | `2b47e65368d8b240a1efb21637da99860c313a80c6360927f72307c93fdcabe4` |
+| `2KXP/i386/nvmewin.sys` | 95232 | `09ab6ae34f3b1cceb30d57ffd3ad036509dc57c0f4c1850e68ddcd882462261f` |
+| `2KXP/i386/nvmewpp.dll` | 29831 | `8363715f47033811e3c378a4c29e45a298954287a8f823e487bfcf07355d60e8` |
+| `2KXP/nvmewin.inf` | 6594 | `0f1f05750687ee852df0f037638d1a5cd5b0fcfdb8857b98cb4cd34137df89bc` |
+| `2KXP/nvmewin.sys` | 95232 | `09ab6ae34f3b1cceb30d57ffd3ad036509dc57c0f4c1850e68ddcd882462261f` |
+| `2KXP/nvmewpp.dll` | 29831 | `8363715f47033811e3c378a4c29e45a298954287a8f823e487bfcf07355d60e8` |
+| `2KXP/rdbench.exe` | 49152 | `8a55bf5ab633f0c29532aab20de78e614b54101f5c54f546d508dac136ca6bed` |
 | `NT/floppy/disk1` | 31 | `7ae2cfae970bba724268e17bef18b98130ded705112b5689b66f761b0dc57323` |
-| `NT/floppy/nvmewin.sys` | 55808 | `2c780f18349eb20c8aa87a773ba8f5ebe71f4600a644478eec09d517d697deac` |
-| `NT/floppy/oemsetup.inf` | 19552 | `0af69eddb999a91aaf64cc7b18937e402e793c37bd1f17b59cd06f052f35a6a1` |
+| `NT/floppy/nvmewin.sys` | 94208 | `e5d66b4413ba779bd069a856b3f9ff59e0019d400fe424aa3654ce77493724e3` |
+| `NT/floppy/oemsetup.inf` | 20150 | `9743c10a1578857c60babaf369d0be8ff237fc0b399ec516e8980e980be493b4` |
 | `NT/floppy/txtsetup.oem` | 3897 | `929809d06f706d2217bbf473835fba2a52c2f9680c6f60bd0e2c947f6fe37380` |
-| `NT/nvmecfg.exe` | 29853 | `6b93c6a5592c2294f244a262538d41395c5b110d34b884e8f036976d9d77bfc2` |
-| `NT/nvmewin.sys` | 55808 | `2c780f18349eb20c8aa87a773ba8f5ebe71f4600a644478eec09d517d697deac` |
-| `NT/oemsetup.inf` | 19552 | `0af69eddb999a91aaf64cc7b18937e402e793c37bd1f17b59cd06f052f35a6a1` |
-
+| `NT/nvmecfg.exe` | 29126 | `c8fa8774ef679c6c3d09cb8dbe3a3ca7ae0e38a713bb79e12aa4fd32ecfdaa31` |
+| `NT/nvmewin.sys` | 94208 | `e5d66b4413ba779bd069a856b3f9ff59e0019d400fe424aa3654ce77493724e3` |
+| `NT/oemsetup.inf` | 20150 | `9743c10a1578857c60babaf369d0be8ff237fc0b399ec516e8980e980be493b4` |
+| `NT/rdbench.exe` | 49152 | `8a55bf5ab633f0c29532aab20de78e614b54101f5c54f546d508dac136ca6bed` |
+| `VISTA7/ages2001test.cer` | 854 | `90676ede6a4fc322b9841e77b2a0b683647d1fffd2b9f3347b0131a382cedae4` |
+| `VISTA7/amd64/nvmewin.sys` | 93744 | `b518883c4b89307f50cd453153188aeac2f01067afa12b3a082d7427f9457d73` |
+| `VISTA7/amd64/nvmewpp.dll` | 29871 | `e4f2e5a814aa2b00b3c23600d0920eb37cc04dcf255c85a8a4d981d54f4293b9` |
+| `VISTA7/amd64/rdbench.exe` | 44032 | `a757e081fcac29d1d1cfe93ce71d7f7efa537dc51b418a6961d4fb22d95c5e28` |
+| `VISTA7/i386/nvmewin.sys` | 95232 | `09ab6ae34f3b1cceb30d57ffd3ad036509dc57c0f4c1850e68ddcd882462261f` |
+| `VISTA7/i386/nvmewpp.dll` | 29831 | `8363715f47033811e3c378a4c29e45a298954287a8f823e487bfcf07355d60e8` |
+| `VISTA7/nvmewin.inf` | 6594 | `0f1f05750687ee852df0f037638d1a5cd5b0fcfdb8857b98cb4cd34137df89bc` |
+| `VISTA7/nvmewin.sys` | 95232 | `09ab6ae34f3b1cceb30d57ffd3ad036509dc57c0f4c1850e68ddcd882462261f` |
+| `VISTA7/nvmewpp.dll` | 29831 | `8363715f47033811e3c378a4c29e45a298954287a8f823e487bfcf07355d60e8` |
+| `VISTA7/rdbench.exe` | 49152 | `8a55bf5ab633f0c29532aab20de78e614b54101f5c54f546d508dac136ca6bed` |
+| `WIN9X/NVMEWIN.MPD` | 86016 | `cee56f038ed6a93488fb2610014a7ed17cdcc8a1793ac0daf450a0f46d4ef0cb` |
+| `WIN9X/NVMEWVSD.VXD` | 6915 | `4051f20c4527099b360897c24354fee1060c6db642bfd708d2768eb19e25d63b` |
+| `WIN9X/nvmecfg.exe` | 29126 | `c8fa8774ef679c6c3d09cb8dbe3a3ca7ae0e38a713bb79e12aa4fd32ecfdaa31` |
+| `WIN9X/nvmewin.inf` | 1996 | `bd22b12e7d51df649de523b1b7765d4650d4ec61448446e795daad8e471d4cef` |
 </details>
 
 ### Requirements
@@ -219,13 +232,13 @@ The 3.4 binaries are in `releases/rdc-nvmewin-3.4`. When building from source, u
 | Windows NT 3.1 / 3.50 / 3.51 / 4.0 | Windows NT 4.0 DDK, Visual C++ 4.x |
 | Windows 2000 / XP / Server 2003 (x86, Alpha) | Windows 2000 DDK (5.00.2195.1; RC1 for Alpha), Visual C++ 6.0 |
 | Windows XP x64 / Server 2003 x64 | Windows Server 2003 SP1 DDK (3790.1830) or WDK 6001.18002 / 7600.16385.1 |
-| Any (cross build) | MinGW-w64 (i686 / x86_64) with import libraries of the target's `scsiport.sys` / `ntoskrnl.exe` |
+| Any (cross build, no Microsoft tools) | MinGW-w64 (i686) and Python 3 with `pefile`: `tools\mingw\mkdrv.sh <nt\|9x\|2k>` (Debian / Ubuntu / WSL: `sudo apt install gcc-mingw-w64 python3-pefile`), see [With MinGW-w64](#with-mingw-w64-cross-build) |
 
 ### Build Instructions
 
 #### For Windows 95 / 98 / Me
 
-Copy the repository's `src` folder to the build machine, edit the paths at the top of `src\9X\build.bat` (`MASM_ROOT`, `C32_ROOT`, `DDKROOT`, and `NVMENT_ROOT` = the copied `src` folder) and the library path in `nvmew9x.lnk`, and run `build.bat` from a `COMMAND.COM` prompt. `set DEBUG=1` first gives a debug build. Output: `9X\NVMEW9X.MPD`; `nmake clean` removes the build output.
+Copy the repository's `src` folder to the build machine, edit the paths at the top of `src\9X\build.bat` (`MASM_ROOT`, `C32_ROOT`, `DDKROOT`, and `NVMEWIN_ROOT` = the copied `src` folder) and the library path in `nvmewin.lnk`, and run `build.bat` from a `COMMAND.COM` prompt. `set DEBUG=1` first gives a debug build. Output: `9X\NVMEWIN.MPD`; `nmake clean` removes the build output.
 
 Before staging the miniport for release, run `nmake check-mpd` in `src\9X` on the Windows packaging host. The miniport requires a PE base relocation directory so IOS can load it away from its preferred base. Link it with `/FIXED:NO`.
 
@@ -241,7 +254,7 @@ src\9X\vsd\build.cmd qemu       REM test image, lines on QEMU's debug console (p
 tests\vsd\run.cmd               REM host test of the list and claim code
 ```
 
-`DDK98` is the Windows 98 SE DDK, installed (`inc\win98`, `src\block\inc`, `bin\LINK.EXE`) or extracted from its cabinets; `stage-ddk.ps1` holds each file it takes to its SHA-256. The build runs the link checks of the layer's origin (no file-scope statics, `omfpub.py`, `omfcheck.py`, `callcheck.py`) and `check-vsd.ps1` (one DDB named `NVMEWVSD`, only the two VxD services of `vsd-services.allow`, the stamp `NVMEWVSD.VXD` and the version of `src\nvmever.h`, the claim string `nvmew9x`, every LE fixup inside its object, no debug-port write in the release image); an image that fails any of them is not left in `obj\`.
+`DDK98` is the Windows 98 SE DDK, installed (`inc\win98`, `src\block\inc`, `bin\LINK.EXE`) or extracted from its cabinets; `stage-ddk.ps1` holds each file it takes to its SHA-256. The build runs the link checks of the layer's origin (no file-scope statics, `omfpub.py`, `omfcheck.py`, `callcheck.py`) and `check-vsd.ps1` (one DDB named `NVMEWVSD`, only the two VxD services of `vsd-services.allow`, the stamp `NVMEWVSD.VXD` and the version of `src\nvmever.h`, the claim string `nvmewin`, every LE fixup inside its object, no debug-port write in the release image); an image that fails any of them is not left in `obj\`.
 
 #### For Windows NT 3.1 / 3.50 / 3.51 / NT 4.0
 
@@ -267,14 +280,14 @@ Output: `obj\i386\nvmewin.sys` (`obj\alpha\`, or the amd64 output directory of a
 
 #### With MinGW-w64 (cross build)
 
-Compile every `.c` file in `src\` with `-ffreestanding -fno-builtin`, `-mrtd` on x86 (stdcall, like the DDK's `/Gz`), `_WIN32_WINNT=0x400` for the NT 3.1–4.0 build or `0x500` for 2000/XP/x64, and link against import libraries of `scsiport.sys` (and `ntoskrnl.exe` on x64). For Windows 9x add `-DNVMENT_W9X -fpack-struct=4`, use `HwInitializationDataSize` 4Ch and export `DriverEntry`. In the `-mrtd` build `__udivmoddi4` and friends must come from a stdcall-aware helper, not from libgcc. `nvment.rc` compiles with `windres` (`-DNVMENT_W9X` for `NVMEW9X.MPD`).
+`tools\mingw\mkdrv.sh <nt|9x|2k> OUT` builds the x86 drivers with MinGW-w64 (i686, GCC 13, binutils 2.41) the way the 3.5 release was built: every `.c` file of `src\` (in the order `nvmemain`, `nvmecmd`, `nvmecpl`, `nvmesatl`, `nvmeutil`, `nvmevmd`, plus `nvmepdo` for 2000/XP) with `-O2 -ffreestanding -fno-builtin -mrtd` (stdcall, like the DDK's `/Gz`), `-march=i486` and `_WIN32_WINNT=0x400` for NT 3.1–4.0 and 9x (`-DNVMEWIN_W9X`), `-march=i586` and `0x500` for 2000/XP; `tools\mingw\inc\miniport.h` (and `tools\mingw\pdo\ntddk.h` for `nvmepdo.c`) in front of the MinGW DDK headers; `memset`, `memcpy` and `memcmp` from `tools\mingw\nvcrt.c` (stdcall, no C runtime); import libraries of `scsiport.sys`, `hal.dll` and `ntoskrnl.exe` made by `tools\mingw\mkimp.py`; `nvmewin.rc` with `windres`. The 9x build exports `DriverEntry` and passes `HwInitializationDataSize` 4Ch. The NT 3.1–4.0 and 9x builds keep no uninitialized section (`objcopy --rename-section .bss=.data,alloc,load,contents,data` on each object): NT 3.1's boot loader and the 9x loader do not clear it. From the 3.5 source of 2026-11-30 the script gives the first 3.5 NT file (with `NOBSS=1`) and the 9x file byte for byte, and the 2000/XP x86 file's code except the order of two stores in `memcpy`'s 8-byte loop. The x64 build (`ntoskrnl.exe` imports, test-signed) is not part of the script.
 
 ### Build Options
 
 ```c
-#define NVMENT_DBG                    // debug output (ScsiDebugPrint)
-// #define NVMENT_DBG_CMD             // extra verbose command logging
-// #define NVMENT_DBG_EXTRA           // now that is just excessive
+#define NVMEWIN_DBG                    // debug output (ScsiDebugPrint)
+// #define NVMEWIN_DBG_CMD             // extra verbose command logging
+// #define NVMEWIN_DBG_EXTRA           // now that is just excessive
 ```
 
 #### Device Manager page (2000/XP/x64)
@@ -285,34 +298,34 @@ Compile every `.c` file in `src\` with `-ffreestanding -fno-builtin`, `-mrtd` on
 
 ## Installation
 
-### Upgrading from NVMENT
+### Upgrading from NVMEWIN
 
-Use the 3.4 release media in `releases/rdc-nvmewin-3.4`.
+Use the 3.5 release media in `releases/rdc-nvmewin-3.5`.
 
-The new NT service, `nvmewin`, installs alongside the old `NVMENT` service. On a system that boots from NVMe, install RDC NVMe driver for Windows first. Copy any custom settings from the old service's `Parameters` key to `HKLM\SYSTEM\CurrentControlSet\Services\nvmewin\Parameters` before rebooting. Reboot and verify that the boot controller uses `nvmewin`. Then remove the old `NVMENT` service key at `HKLM\SYSTEM\CurrentControlSet\Services\NVMENT`, `%SystemRoot%\System32\drivers\nvment.sys`, and `%SystemRoot%\System32\nvmentpp.dll` if present. The setup files leave removal to you.
+The new NT service, `nvmewin`, installs alongside the old `NVMEWIN` service. On a system that boots from NVMe, install RDC NVMe driver for Windows first. Copy any custom settings from the old service's `Parameters` key to `HKLM\SYSTEM\CurrentControlSet\Services\nvmewin\Parameters` before rebooting. Reboot and verify that the boot controller uses `nvmewin`. Then remove the old `NVMEWIN` service key at `HKLM\SYSTEM\CurrentControlSet\Services\NVMEWIN`, `%SystemRoot%\System32\drivers\nvmewin.sys`, and `%SystemRoot%\System32\nvmewpp.dll` if present. The setup files leave removal to you.
 
-On Windows 9x/Me, finish installing the new driver and verify that `NVMEW9X.MPD` and `NVMEWVSD.VXD` are in `WINDOWS\SYSTEM\IOSUBSYS`. Then delete `NVMENT9X.MPD` and `NVMENTVS.VXD` from that folder before the first reboot so that IOS starts with just the new files. If Windows has either old file open, remove it in DOS mode after shutting down Windows, before starting Windows again.
+On Windows 9x/Me, finish installing the new driver and verify that `NVMEWIN.MPD` and `NVMEWVSD.VXD` are in `WINDOWS\SYSTEM\IOSUBSYS`. Then delete `NVMEWIN9X.MPD` and `NVMEWINVS.VXD` from that folder before the first reboot so that IOS starts with just the new files. If Windows has either old file open, remove it in DOS mode after shutting down Windows, before starting Windows again.
 
 ### Installation Media
 
 [The 3.3 archive](releases/rdc-nvmewin-3.3/) contains the original shipped installers and binaries.
-The 3.4 directory contains the binaries, setup files and floppy tag files for this release. [See the 3.4 file list.](releases/rdc-nvmewin-3.4/README.txt)
+The 3.5 directory contains the binaries, setup files and floppy tag files for this release. [See the 3.5 file list.](releases/rdc-nvmewin-3.5/README.txt)
 
 The F6 disks carry a flat copy of `nvmewin.inf` (no `i386\`/`amd64\` subdirectories): text-mode setup copies the driver and the INF flat into `%SystemRoot%\OemDir`, and GUI-mode setup installs the controller again from there — with the subdirectories it would ask for the file ("Files Needed").
 
 Every INF matches the NVMe class code `PCI\CC_010802`, so any NVMe controller is offered.
 
-The 3.4 2000/XP media also include `nvmewpp.dll`, the [Device Manager page](#device-manager-page): the x86 build in `2KXP\`, `i386\` and `floppy_i386\`, the x64 build in `amd64\` and `floppy_amd64\`. `nvmewin.inf` copies it into `System32` and registers it (`EnumPropPages32`); `txtsetup.oem` lists it as a `dll` so that it is on the F6 disk's way into `OemDir` as well. Without it the driver works as before, only the tab is missing.
+The 3.5 2000/XP and Vista/7 media also include `nvmewpp.dll`, the [Device Manager page](#device-manager-page): the x86 build in `2KXP\`, `i386\` and `floppy_i386\`, the x64 build in `amd64\` and `floppy_amd64\`. `nvmewin.inf` copies it into `System32` and registers it (`EnumPropPages32`); `txtsetup.oem` lists it as a `dll` so that it is on the F6 disk's way into `OemDir` as well. Without it the driver works as before, only the tab is missing.
 
 ### Installing
 
 #### Windows 95 / 98 / Me
 
-Windows 9x/Me setup itself runs through the BIOS (INT 13h), so there is no F6-style driver step — install the driver once Windows is up. Copy `releases\rdc-nvmewin-3.4\9X\nvmew9x.inf`, `NVMEW9X.MPD` and `NVMEWVSD.VXD` to a folder on the hard disk (for example `C:\NVMEWIN`), then:
+Windows 9x/Me setup itself runs through the BIOS (INT 13h), so there is no F6-style driver step — install the driver once Windows is up. Copy `releases\rdc-nvmewin-3.5\WIN9X\nvmewin.inf`, `NVMEWIN.MPD` and `NVMEWVSD.VXD` to a folder on the hard disk (for example `C:\NVMEWIN`), then:
 
 1. Let the **New Hardware Found** wizard pick up the controller, or open **Device Manager**, where it is listed as an unknown **PCI Mass Storage Controller** (or under **Other devices**).
 2. Choose **Driver from disk** (wizard) or **Properties → Driver → Update Driver** (Windows 98/Me; Windows 95: **Change Driver → Have Disk**) and point it at the folder.
-3. Select **NVMe Storage Controller (RDC)** and reboot. `NVMEW9X.MPD` and `NVMEWVSD.VXD` are copied to `WINDOWS\SYSTEM\IOSUBSYS`; IOS loads the layer from there at every start (see [Large requests on Windows 98 SE, Me and 95](#large-requests-on-windows-98-se-me-and-95)).
+3. Select **NVMe Storage Controller (RDC)** and reboot. `NVMEWIN.MPD` and `NVMEWVSD.VXD` are copied to `WINDOWS\SYSTEM\IOSUBSYS`; IOS loads the layer from there at every start (see [Large requests on Windows 98 SE, Me and 95](#large-requests-on-windows-98-se-me-and-95)).
 
 If the protected-mode driver fails to load, Windows 9x falls back to MS-DOS compatibility mode for the affected disks (check **Device Manager → Performance** and `BOOTLOG.TXT`).
 
@@ -320,11 +333,11 @@ If the protected-mode driver fails to load, Windows 9x falls back to MS-DOS comp
 
 #### GUI-mode setup (Windows 2000/XP/XP x64/Server 2003)
 
-In Device Manager (or the Found New Hardware / Add Hardware wizard) choose **Have Disk**, point it at `releases\rdc-nvmewin-3.4\2KXP` and select **NVMe Storage Controller (RDC)** on both x86 and x64. The same INF serves x86 (`i386\nvmewin.sys`) and x64 (`amd64\nvmewin.sys`). It also supports a separately built Alpha driver. The driver installs as service `nvmewin`, group `SCSI Miniport`, boot start.
+In Device Manager (or the Found New Hardware / Add Hardware wizard) choose **Have Disk**, point it at `releases\rdc-nvmewin-3.5\2KXP` and select **NVMe Storage Controller (RDC)** on both x86 and x64. The same INF serves x86 (`i386\nvmewin.sys`) and x64 (`amd64\nvmewin.sys`). It also supports a separately built Alpha driver. The driver installs as service `nvmewin`, group `SCSI Miniport`, boot start.
 
 #### Text-mode (F6) setup — Windows 2000/XP/XP x64/Server 2003
 
-Copy the contents of `releases\rdc-nvmewin-3.4\2KXP\floppy_i386\` (x86) or `releases\rdc-nvmewin-3.4\2KXP\floppy_amd64\` (x64) onto a floppy disk (or a virtual floppy image), press **F6** at the start of text-mode setup and select **NVMe Storage Controller (RDC)**. Setup then lists the namespaces as disks, partitions, formats and installs onto them; GUI-mode setup installs the controller again from the flat INF in `OemDir`.
+Copy the contents of `releases\rdc-nvmewin-3.5\2KXP\floppy_i386\` (x86) or `releases\rdc-nvmewin-3.5\2KXP\floppy_amd64\` (x64) onto a floppy disk (or a virtual floppy image), press **F6** at the start of text-mode setup and select **NVMe Storage Controller (RDC)**. Setup then lists the namespaces as disks, partitions, formats and installs onto them; GUI-mode setup installs the controller again from the flat INF in `OemDir`.
 
 Text-mode setup starts the driver with a bare service key — the `[Config]` values of `txtsetup.oem` only reach the installed system — and the XP x64 / Server 2003 x64 ScsiPort fails to start the controller without `Parameters\PnpInterface\5`. `DriverEntry` therefore creates that value itself when the `PnpInterface` key is missing.
 
@@ -337,16 +350,16 @@ For a report, include the driver version, whether F6 was used, the exact Setup s
 
 #### Windows Vista / 7 and later
 
-Windows Vista SP2 x86 and Windows 7 SP1 x86 include ScsiPort. The previous 3.4 SYS (013b297) passed the emulated Thunderbolt data-disk tests on both systems, including a held-write removal test on Windows 7. TESTS.TXT records all 15 release reruns on 64a5d6e as passed on the shipping files. The historical 3.3 section also covers boot, hibernation and crash-dump testing. See [TESTS.TXT](TESTS.TXT).
+Windows Vista SP2 x86 and Windows 7 SP1 x86 include ScsiPort. `releases\rdc-nvmewin-3.5\VISTA7` is a complete copy of the 2000/XP files without the F6 floppy folders. The previous 3.4 SYS (013b297) passed the emulated Thunderbolt data-disk tests on both systems, including a held-write removal test on Windows 7. TESTS.TXT records all 15 release reruns on 64a5d6e as passed on the shipping files. The historical 3.3 section also covers boot, hibernation and crash-dump testing. See [TESTS.TXT](TESTS.TXT).
 
-- **x86:** Device Manager → the controller → **Update Driver Software** → **Browse my computer** → **Let me pick** → **Have Disk**, `releases\rdc-nvmewin-3.4\2KXP\nvmewin.inf`, and confirm *Install this driver software anyway*. For a controller without a driver, `pnputil -i -a nvmewin.inf` from an administrator prompt installs it as well on Windows 7 (not on Vista, whose pnputil leaves such a device alone: use Device Manager there). Windows' own signed driver (stornvme (8.1 and later; Windows 7 with update KB2990941)) is preferred by Windows, so the driver has to be picked explicitly.
-- **x64:** The 3.4 x64 driver is test-signed with the RDC nvmewin certificate. Windows XP x64 and Server 2003 x64 load the driver as before.
+- **x86:** Device Manager → the controller → **Update Driver Software** → **Browse my computer** → **Let me pick** → **Have Disk**, `releases\rdc-nvmewin-3.5\VISTA7\nvmewin.inf`, and confirm *Install this driver software anyway*. For a controller without a driver, `pnputil -i -a nvmewin.inf` from an administrator prompt installs it as well on Windows 7 (not on Vista, whose pnputil leaves such a device alone: use Device Manager there). Windows' own signed driver (stornvme (8.1 and later; Windows 7 with update KB2990941)) is preferred by Windows, so the driver has to be picked explicitly.
+- **x64:** The 3.5 x64 driver is test-signed with the ages2001 test certificate (`2KXP\ages2001test.cer`, the same file in `VISTA7`; 3.4 used the RDC nvmewin certificate). Windows XP x64 and Server 2003 x64 load the driver as before.
   Windows Vista and later x64 require Test Mode and the bundled certificate.
-  Open an administrator Command Prompt in the release's `2KXP` directory and run the following commands.
+  Open an administrator Command Prompt in the release's `VISTA7` directory and run the following commands.
 
   ```cmd
-  certutil -addstore Root rdc-nvmewin-sha1-test-20000101-to-20391231.cer
-  certutil -addstore TrustedPublisher rdc-nvmewin-sha1-test-20000101-to-20391231.cer
+  certutil -addstore Root ages2001test.cer
+  certutil -addstore TrustedPublisher ages2001test.cer
   bcdedit /set testsigning on
   ```
 
@@ -356,8 +369,8 @@ Windows Vista SP2 x86 and Windows 7 SP1 x86 include ScsiPort. The previous 3.4 S
 
 #### Windows NT 3.1 / 3.50 / 3.51 / NT 4.0
 
-- **Installed system**: NT 3.x: *Windows NT Setup* → *Options* → *Add/Remove SCSI Adapters* → *Add* → *Other (requires disk)*. NT 4.0: *Control Panel* → *SCSI Adapters* → *Drivers* → *Add* → *Have Disk*. Give `releases\rdc-nvmewin-3.4\NT\floppy`.
-- **Text-mode setup** (system disk on NVMe): press **S** at the mass storage screen (F6 on NT 4.0) and give the driver disk `releases\rdc-nvmewin-3.4\NT\floppy`. Select **NVMe Storage Controller (RDC)**.
+- **Installed system**: NT 3.x: *Windows NT Setup* → *Options* → *Add/Remove SCSI Adapters* → *Add* → *Other (requires disk)*. NT 4.0: *Control Panel* → *SCSI Adapters* → *Drivers* → *Add* → *Have Disk*. Give `releases\rdc-nvmewin-3.5\NT\floppy`.
+- **Text-mode setup** (system disk on NVMe): press **S** at the mass storage screen (F6 on NT 4.0) and give the driver disk `releases\rdc-nvmewin-3.5\NT\floppy`. Select **NVMe Storage Controller (RDC)**.
 
 The miniport is installed as a boot driver (`Start = 0`). `oemsetup.inf` also sets the disk class driver (`scsidisk` on NT 3.x, `disk` on NT 4.0) to start at boot: a class driver that starts at boot while the miniport starts later does not claim the disks, and the NVMe disks would not show up at all.
 
@@ -372,11 +385,11 @@ Registry values set at install time on the NT family (`nvmewin.inf`, `txtsetup.o
 - **`Parameters\Device`** – `MaximumSGList` (255; 512 on NT 3.1–4.0) and `NumberOfRequests` (32)
 - **2000/XP/x64 only** – `Parameters\PnpInterface\5 = 1` (PnP on the PCI bus); created by the driver when missing
 
-On Windows 9x/Me, `nvmew9x.inf` registers the controller with `DevLoader = *IOS` and `PortDriver = NVMEW9X.MPD` (plus `DontLoadIfConflict = Y`).
+On Windows 9x/Me, `nvmewin.inf` registers the controller with `DevLoader = *IOS` and `PortDriver = NVMEWIN.MPD` (plus `DontLoadIfConflict = Y`).
 
 ### Driver parameters
 
-On the NT family the driver reads the ScsiPort argument string: the `REG_SZ` value `DriverParameters` (or `DriverParameter`) under `HKLM\SYSTEM\CurrentControlSet\Services\nvmewin\Parameters\Device` (create the keys if they are missing; reboot to apply). On Windows 95/98/Me `SCSIPORT.PDR` passes the string value `AdapterSettings` of the controller's driver key (`HKLM\System\CurrentControlSet\Services\Class\SCSIAdapter\000n`, the one whose `PortDriver` is `NVMEW9X.MPD`), for example `"AdapterSettings"="HOTPLUG=1"`.
+On the NT family the driver reads the ScsiPort argument string: the `REG_SZ` value `DriverParameters` (or `DriverParameter`) under `HKLM\SYSTEM\CurrentControlSet\Services\nvmewin\Parameters\Device` (create the keys if they are missing; reboot to apply). On Windows 95/98/Me `SCSIPORT.PDR` passes the string value `AdapterSettings` of the controller's driver key (`HKLM\System\CurrentControlSet\Services\Class\SCSIAdapter\000n`, the one whose `PortDriver` is `NVMEWIN.MPD`), for example `"AdapterSettings"="HOTPLUG=1"`.
 
 | Value | Effect |
 |---|---|
@@ -393,6 +406,7 @@ On the NT family the driver reads the ScsiPort argument string: the `REG_SZ` val
 | `FUA=1` | Use Force Unit Access for ordinary writes on controllers with a volatile write cache. Preserves the selected queuing policy. |
 | `QUEUES=n` | I/O queue pairs, 1–4 (default 4 on the NT family, 1 on 9x; 1 in the dump stack). The controller may grant fewer (Set Features Number of Queues) |
 | `ADMIN=1` | Destructive and controller-wide admin commands through the `NvmeMini` pass-through: Format NVM, Sanitize, Namespace Management and Attachment, Firmware Download and Commit, Security Send/Receive, and Set Features beyond the harmless ones. Off by default; see [Administration](#administration) |
+| `MSI=0` / `MSI=1` / `MSI=2` | Message-signaled interrupts on NT 3.1 (MPS HAL patched by NTCPUPAE 1.0), NT 3.5–4.0 (MPS/APIC HAL), 2000, XP and Server 2003 (x86 and x64): MSI-X, else MSI, else the INTx line, else Fast Polling, each step taken when the interrupts of the one before do not arrive. `MSI=0` keeps the INTx line, `MSI=1` uses MSI and never MSI-X, `MSI=2` also uses them when another PCI function shares the INTx line (off by default there; see [MSI-X and MSI](#msi-x-and-msi)) |
 
 Several values are separated by spaces. The crash dump / hibernation instance is recognized by the `DUMP=` string ScsiPort passes to it.
 
@@ -408,7 +422,7 @@ On Windows 2000, XP and Server 2003 (x86 and x64) the controller's properties in
 
 ### Port program (NT 3.1–4.0, 9x/Me)
 
-NT 3.1–4.0 have no Device Manager, and the Device Manager of Windows 95/98/Me takes no such page. There `nvmecfg.exe` (in `releases\rdc-nvmewin-3.4\NT` and `releases\rdc-nvmewin-3.4\9X`, built from the same `tools\portpage.c`) shows the same list in a window of its own; it also runs on 2000/XP:
+NT 3.1–4.0 have no Device Manager, and the Device Manager of Windows 95/98/Me takes no such page. There `nvmecfg.exe` (in `releases\rdc-nvmewin-3.5\NT` and `releases\rdc-nvmewin-3.5\WIN9X`, built from the same `tools\portpage.c`) shows the same list in a window of its own; it also runs on 2000/XP:
 
 - **Controller** lists the controllers using this driver. On NT 3.1–4.0 they are found through ScsiPort (`HKLM\HARDWARE\DEVICEMAP\Scsi`, `\\.\ScsiN:`), with the namespaces and their devices as the controller reports them and its PCI location from the GET_LOCATION IOCTL; the string is `DriverParameters`, as above. On 9x/Me they are the driver keys whose `PortDriver` is the miniport; each controller has its own `AdapterSettings` string, and since 9x offers no way to ask the miniport, the usual namespaces are listed without devices (other items can be typed into the box).
 - Select a line and press **Turn on / off** (or double-click it); `[X]` is on. The box below shows the whole string and can be edited directly.
@@ -419,17 +433,17 @@ NT 3.1–4.0 have no Device Manager, and the Device Manager of Windows 95/98/Me 
 ### Build-time limits
 
 ```c
-#define NVMENT_MAX_LUNS                 32      // namespaces per controller (target n / 8, LUN n % 8)
-#define NVMENT_MAX_SG_PAGES             32      // PRP list page pool
-#define NVMENT_MAX_CONTROLLERS          32
-#define NVMENT_WATCHDOG_USEC            100000  // interrupt watchdog while commands are outstanding
-#define NVMENT_MISSED_IRQ_LIMIT         5       // lost interrupts before Fast Polling
-#define NVMENT_APST_MAX_LATENCY_US      100000  // APST: deepest state with an exit latency up to 100 ms
+#define NVMEWIN_MAX_LUNS                 32      // namespaces per controller (target n / 8, LUN n % 8)
+#define NVMEWIN_MAX_SG_PAGES             32      // PRP list page pool
+#define NVMEWIN_MAX_CONTROLLERS          32
+#define NVMEWIN_WATCHDOG_USEC            100000  // interrupt watchdog while commands are outstanding
+#define NVMEWIN_MISSED_IRQ_LIMIT         5       // lost interrupts before Fast Polling
+#define NVMEWIN_APST_MAX_LATENCY_US      100000  // APST: deepest state with an exit latency up to 100 ms
 ```
 
 ## Debugging
 
-A debug build (`NVMENT_DBG`) writes its messages through `ScsiDebugPrint()`, prefixed `RDC NVMe driver for Windows:` — to the kernel debugger (WinDbg, i386kd) on the NT family and to the debug terminal on Windows 9x (`set DEBUG=1` builds). Useful kernel debugger commands:
+A debug build (`NVMEWIN_DBG`) writes its messages through `ScsiDebugPrint()`, prefixed `RDC NVMe driver for Windows:` — to the kernel debugger (WinDbg, i386kd) on the NT family and to the debug terminal on Windows 9x (`set DEBUG=1` builds). Useful kernel debugger commands:
 
 ```
 !scsiport.miniport <DeviceExtension>
@@ -500,15 +514,15 @@ A namespace whose LBA format has metadata (MS ≠ 0) is used when the metadata i
 
 ### IOCTL interface
 
-`IOCTL_SCSI_MINIPORT` requests to `\\.\ScsiN:` with the signature `NVMENT  ` (the old `NVME2KDB` is still accepted):
+`IOCTL_SCSI_MINIPORT` requests to `\\.\ScsiN:` with the signature `NVMEWIN  ` (the old `NVME2KDB` is still accepted):
 
 | Code | Function |
 |---|---|
-| `1000h` QUERY_INFO | Optional `NVMENT_INFO` after the header: driver and NVMe version, flags (bit 0 Fast Polling, bit 1 powered down, bit 2 write cache, bit 3 TRIM mode, bit 4 APST, bit 5 host memory buffer), LUN count, power state, maximum transfer, deepest queue, interrupt count, NSID / block size / size of every LUN; since 3.3, when the buffer has room for them, the I/O queue pairs in use and the entries per queue |
+| `1000h` QUERY_INFO | Optional `NVMEWIN_INFO` after the header: driver and NVMe version, flags (bit 0 Fast Polling, bit 1 powered down, bit 2 write cache, bit 3 TRIM mode, bit 4 APST, bit 5 host memory buffer), LUN count, power state, maximum transfer, deepest queue, interrupt count, NSID / block size / size of every LUN; since 3.3, when the buffer has room for them, the I/O queue pairs in use and the entries per queue |
 | `1001h` TRIM_MODE_ON | A 4 KB pattern after the header; writes of that pattern become deallocates |
 | `1002h` TRIM_MODE_OFF | Back to normal writes |
 | `1003h` GET_LOCATION | A `ULONG` after the header: the controller's PCI location, bus in bits 31:16, device in 15:8, function in 7:0 (for the port program on NT 3.1–4.0) |
-| `1004h` TRIM_STATUS | `NVMENT_TRIM_STATUS` after the header: in the path, target and LUN of a namespace; out whether it is there (bit 0), whether its pattern writes become deallocates (bit 1) and whether the mode is on (bit 2), its block size, and the bytes the adapter deallocated and wrote as data (a controller without Dataset Management) since `TRIM_MODE_ON` |
+| `1004h` TRIM_STATUS | `NVMEWIN_TRIM_STATUS` after the header: in the path, target and LUN of a namespace; out whether it is there (bit 0), whether its pattern writes become deallocates (bit 1) and whether the mode is on (bit 2), its block size, and the bytes the adapter deallocated and wrote as data (a controller without Dataset Management) since `TRIM_MODE_ON` |
 | `1010h` POWER_DOWN | Waits for queued commands, shutdown notification, controller disabled; the next request or POWER_UP brings it back |
 | `1011h` POWER_UP | Set the controller up again |
 
@@ -546,13 +560,13 @@ A DRAM-less SSD keeps part of its tables in host memory if the host gives it som
 
 ### Large requests on Windows 98 SE, Me and 95
 
-On Windows 98 SE and Me `SCSIPORT.PDR` asks IOS for physical scatter/gather lists (`DCB_dmd_phys_sgd`). With that demand IOS's criteria routine refuses a request over 512 KB, or of more than 17 physical pieces, and sends it as 63 KB pieces one after another, whatever the miniport allows (up to 2 MB here). In the historical NVMENT 3.3 tests under QEMU on 98 SE, requests of 1 and 2 MB reached the drive as 63 KB commands, and so did requests of 128 KB or more when the buffer was in pieces.
+On Windows 98 SE and Me `SCSIPORT.PDR` asks IOS for physical scatter/gather lists (`DCB_dmd_phys_sgd`). With that demand IOS's criteria routine refuses a request over 512 KB, or of more than 17 physical pieces, and sends it as 63 KB pieces one after another, whatever the miniport allows (up to 2 MB here). In the historical NVMEWIN 3.3 tests under QEMU on 98 SE, requests of 1 and 2 MB reached the drive as 63 KB commands, and so did requests of 128 KB or more when the buffer was in pieces.
 
-`NVMEWVSD.VXD` is an IOS layer (vendor-supplied driver) above `SCSIPORT.PDR` that removes that demand and builds the physical list itself, so a request up to the miniport's maximum transfer arrives whole. `NVMEWVSD.VXD` should increase transfer speed about 5x, from 200+ MB/s to 1000+ MB/s. With it every request of 128 KB to 2 MB reached the drive as one command, and the data compared equal at buffer offsets 0, 512 and 3,584 bytes (98 SE under QEMU, NVMENT 3.3).
+`NVMEWVSD.VXD` is an IOS layer (vendor-supplied driver) above `SCSIPORT.PDR` that removes that demand and builds the physical list itself, so a request up to the miniport's maximum transfer arrives whole. `NVMEWVSD.VXD` should increase transfer speed about 5x, from 200+ MB/s to 1000+ MB/s. With it every request of 128 KB to 2 MB reached the drive as one command, and the data compared equal at buffer offsets 0, 512 and 3,584 bytes (98 SE under QEMU, NVMEWIN 3.3).
 
-- **Which disks**: only a physical device whose port is `nvmew9x` (the miniport file's base name, whatever its letter case), that asks for physical lists and reports at most 2 MB, and that has no entry of the layer yet. Every other disk (IDE, other ScsiPort miniports, USB storage, logical and removable devices) is left untouched, and so is a copy of the miniport under another file name.
+- **Which disks**: only a physical device whose port is `nvmewin` (the miniport file's base name, whatever its letter case), that asks for physical lists and reports at most 2 MB, and that has no entry of the layer yet. Every other disk (IDE, other ScsiPort miniports, USB storage, logical and removable devices) is left untouched, and so is a copy of the miniport under another file name.
 - **What it changes**: one calldown entry whose demand is the device's without `phys_sgd` (the word and dword alignment demands stay, so IOS still copies a misaligned buffer); for each request with data it puts its own physical list in the request and the original fields back in its callback. It allocates nothing, waits for nothing, and touches no register or registry value; a request it cannot build a list for fails with an error, nothing sent down. Once registered it cannot be unloaded.
-- **Install and remove**: `nvmew9x.inf` copies it with the miniport to `SYSTEM\IOSUBSYS`, from where IOS loads every `.VXD` at start. To remove it, delete `WINDOWS\SYSTEM\IOSUBSYS\NVMEWVSD.VXD` and restart; the 9x class installer runs no removal section of an INF. Without the miniport installed it registers, claims nothing and does nothing.
+- **Install and remove**: `nvmewin.inf` copies it with the miniport to `SYSTEM\IOSUBSYS`, from where IOS loads every `.VXD` at start. To remove it, delete `WINDOWS\SYSTEM\IOSUBSYS\NVMEWVSD.VXD` and restart; the 9x class installer runs no removal section of an INF. Without the miniport installed it registers, claims nothing and does nothing.
 - **Windows 95**: its IOS cuts requests the same way; the LE header carries DDK version 0400h, which 95's loader requires (98's 040Ah is refused). In the historical Windows 95 OSR2 beta test under QEMU, the layer claimed the disk and 1 and 2 MB requests arrived whole.
 - **NT family**: no such cut exists there; nothing of the kind applies.
 - **Origin and licence**: the layer is xHCI98's `S98VSD.VXD` (https://github.com/yeokm1/xhci98, 3.6.0.0, `src/vsd`, written for Stor98; its design record 30 has the reasoning). It is under the 3-Clause BSD License like the rest of the tree (`LICENSE`); it is a VxD of its own and no miniport image contains any of it.
@@ -627,7 +641,59 @@ FFFCh: synchronous (polled) command
 FFFDh / FFFEh: delete I/O CQ / SQ at shutdown
 ```
 
+### MSI-X and MSI
+
+Windows before Vista has no message-signaled interrupts. The driver programs them itself, with code derived from [msi4nt](https://github.com/Retro-Driver-Consortium/rdc-lib-msi4nt) 1.0.0 by Yeo Kheng Meng (Retro Driver Consortium), in `src/msixcore.h` under the Mozilla Public License 2.0 (`LICENSE-MPL`); the rest of the driver keeps its own license.
+
+- ScsiPort connects the adapter's INTx line as before. The driver takes the vector of that line (the translated interrupt of `IRP_MN_START_DEVICE` on 2000 and later, `HalGetInterruptVector` on NT 3.5–4.0) and programs the function's MSI-X table entry 0, or its MSI capability, to send that vector to the local APIC of the processor that sets the adapter up (fixed delivery, physical destination, edge). `HwInterrupt` runs unchanged; the INTx line stays quiet (Interrupt Disable set).
+- Only on an APIC HAL (an IDT vector of 50h or above whose IRQL matches it; `halapic`, `halmps`, `halaacpi`, `halmacpi`, the x64 HAL) with the local APIC enabled and not in x2APIC mode. The Standard PC and ACPI PC (PIC) HALs keep the INTx line.
+- Off when another PCI function shares the INTx line: a message on the vector of a level-triggered I/O APIC input that another device also asserts could leave that input without its end-of-interrupt. `MSI=2` uses it anyway. 2000 and later compare the line numbers in configuration space; a function whose decoding is still off counts too (on 2000 and later it may simply not be started yet). NT 3.5–4.0 compare the system vectors `HalGetInterruptVector` gives for the lines, because the MPS HAL of those systems shows every function its own line number (on QEMU: 36, 40, 48, 52 for four functions on IRQ 10 and 11). The functions with an interrupt pin are looked at again while commands run: one that is routed onto this function's line later (Windows 2000 and later: ACPI programs a function's link when PnP starts it, which can be after this driver took messages; seen on Windows 2000 in QEMU, SDHCI moved from IRQ 10 to 11) makes the driver go back to the INTx line for good.
+- Order: MSI-X (when its table is in a BAR the driver can map), MSI, then the INTx line, then Fast Polling. The interrupt watchdog takes the next step when completions keep arriving without their interrupt.
+- NT 3.1: its ScsiPort has no PCI bus, so the adapter is declared on the EISA bus (a scatter/gather master then gets real 32-bit addresses). The backported NT 3.1 MPS HAL maps an EISA interrupt only for IRQs the BIOS MP table lists, and reports a PCI function's line in its own encoding (device × 4 + pin), so a PCI function got no vector and the driver ran Fast Polling. With the MPS HAL patched by NTCPUPAE 1.0, which exports `HalGetBusDataByOffset` / `HalSetBusDataByOffset` and answers an ISA/EISA request whose vector is tagged `0x5043xxyy` (PCI bus `xx`) through its PCI bus handler, the driver passes that tag and gets the line's vector: the INTx line is connected by default, and MSI-X / MSI follow as on NT 3.5–4.0. With any other NT 3.1 HAL nothing changes.
+- Windows NT 3.1 (no `HalGetBusDataByOffset`) and Windows 95/98/Me (no local APIC programming in a .MPD): the INTx line.
+
+### Boot loaders without NTDETECT (Longhorn 5472 bootmgr and winload)
+
+The bootmgr and winload of Longhorn build 5472 can start Windows XP, but they run no NTDETECT: `HKLM\HARDWARE\DESCRIPTION\System\MultifunctionAdapter` then has no `PCI` entry, and the ScsiPort of XP fails a PCI miniport with `STATUS_DEVICE_DOES_NOT_EXIST` before `HwFindAdapter` (0x7B, `C0000034`). Before `ScsiPortInitialize` the driver creates the missing entries itself (volatile keys: one `PCI` adapter per bus up to the last bridge's subordinate bus, with the PCI registry information NTDETECT would have written; `src/pcidesc.h`). With NTLDR nothing changes: the entries are there already. The BCD of that loader has to name the disk (MBR signature), the partition (byte offset) and `\WINDOWS` of the XP installation.
+
+## Performance
+
+Measured in QEMU 8.2 with the test hooks in `tests/qemu` (no hardware of that class here): the NVMe model completes reads and writes on a PCIe 5.0 x4 link model (`QEMU_NVME_LINK_MBPS=14000`, transfers serialized on the link) with 60 µs media latency (`QEMU_NVME_LAT_US=60`), on the virtual clock; QEMU runs with `-icount shift=0`, so the guest CPU executes one instruction per nanosecond (1 GIPS) whatever the host does, and the guest's own timers measure. Windows XP x64 SP1, one CPU, MSI-X, a 64 GB disk (null back end), `rdbench <disk> <KB> 32 <MB>`:
+
+| Request | 3.5 before the set-up changes | 3.5 | CPU |
+|---|---|---|---|
+| 2 MB sequential read, 32 in flight | 5,197 MB/s | 6,809 MB/s | 100% |
+| 1 MB | 6,034 MB/s | 7,744 MB/s | 100% |
+| 256 KB | 5,530 MB/s | 6,354 MB/s | 100% |
+| 128 KB | 4,595 MB/s | 5,218 MB/s | 100% |
+| 4 KB random read | 65,780 IO/s | 67,535 IO/s | 99% |
+
+- The 14,000 MB/s link is not the limit there: without the link model (an instant device) 1 MB reads give 7,791 MB/s. The ceiling is the one CPU that runs the request path; an instruction-count profile of 2 MB reads shows ntoskrnl (I/O manager, locking and mapping the buffer) 60%, the driver 16%, ScsiPort 7%, the HAL 6%.
+- 1 MB requests are the best size: ScsiPort of XP takes at most 255 scatter/gather entries (`MaximumSGList`), so 2 MB requests are split.
+- About 7.7 GB/s per GIPS of the CPU that runs the path: a CPU core doing 1.8 GIPS or more on this code keeps a 14 GB/s PCIe 5.0 x4 SSD busy. Real-hardware numbers are still to be measured.
+- MSI-X against INTx (`MSI=0`), same set-up: 1 MB reads 7,744 against 6,614 MB/s, 4 KB random 67.5k against 65.1k IO/s.
+- Results at a queue depth of 1 are not given: with `-icount ... sleep=off` the virtual clock jumps ahead while the guest waits for the host's block layer, which adds latency the device does not have.
+
 ## Version history
+
+### 3.5 — 2026-12-02
+
+Built on 3.4 (Yeo Kheng Meng); everything in 3.4 stays.
+
+- **Changed (release folders):** `releases\rdc-nvmewin-3.5\9X` is now `releases\rdc-nvmewin-3.5\WIN9X`, and `releases\rdc-nvmewin-3.5\VISTA7` is a complete copy of the 2000/XP files (INF, x86 and x64 drivers, Device Manager page, test certificate) for Windows Vista and 7; the F6 floppy folders stay in `2KXP`.
+- **Fixed (Windows NT 3.1): globals that NT 3.1's boot loader leaves uninitialized.** NT 3.1's loader does not clear a driver's uninitialized data (`.bss`); the flags of the NT 3.1 PCI access and the READ CAPACITY(16) choice could start non-zero (with AHCIWIN and MMCWIN this lost the controller). `DriverEntry` now clears them on the NT build as on 9x, and the NT binary has no uninitialized section (zeros in the file). The 9x and 2000/XP binaries are unchanged.
+- **Changed:** the amd64 driver is test-signed with a new "ages2001 Test Signing (retro storage drivers)" certificate (SHA-1 thumbprint `ABBB65DB16F799F88658A3B4A69AC4B2E3D31C28`); the key of the earlier one is no longer available. The driver code is unchanged. On 64-bit Vista/7 in test mode import the new `ages2001test.cer`.
+- **Fixed: STOP 0x7B after `oemsetup.inf` installed NVMEWIN on NT 3.1–4.0 that still had NVMENT or nvme2k.** The new `NVMEWIN` service was added next to the old one, both started at boot and both drove the same controller; the one that initialized second reset it and the system disk was lost (copying the new `.sys` over `nvment.sys / nvme2k.sys` kept one service and booted). `oemsetup.inf` now sets the old service's `Start` to 4 (disabled; its file stays and can be deleted). The miniport itself never depended on its service name: under its own `NVMEWIN` key, installed as `oemsetup.inf` installs it, it boots NT 3.1 in QEMU (see `TESTS.TXT`).
+- **Windows 9x/Me names without "9X":** the miniport is `NVMEWIN.MPD` (was `NVMEW9X.MPD`) and the INF `nvmewin.inf` in `9X` (was `nvmew9x.inf`); `NVMEWVSD.VXD` claims the port `nvmewin` (3.4's VSD with its claim string changed). Upgrading on 9x: Update Driver with the new INF. The miniport IOCTL signature is `NVMEWIN ` (`NVMENT  ` is still accepted).
+- **Fixed (as AHCIWIN issue #5): Windows 9x:** BAR0 that CONFIGMG moves into the reserved area at the top of RAM when it stops and starts the controller (Add New Hardware, Device Manager Remove and Refresh) is moved back to where the controller registers last answered (`HKLM\Software\RDC\NVMEWIN`); before, the controller failed with Code 10.
+- **Boot through the Longhorn 5472 bootmgr and winload** (Windows XP): the PCI bus entries NTDETECT would have written are created by the driver, so ScsiPort no longer stops with 0x7B before `HwFindAdapter`. See [Boot loaders without NTDETECT](#boot-loaders-without-ntdetect-longhorn-5472-bootmgr-and-winload).
+- **MSI-X** (and MSI on controllers that only have MSI) on NT 3.1 (MPS HAL patched by NTCPUPAE 1.0), NT 3.5–4.0 (MPS/APIC HAL), 2000, XP and Server 2003 (x86 and x64): the table entry is armed masked before the queues are created and unmasked in `HwInitialize`; INTMS/INTMC are not touched while MSI-X is on (NVMe 3.1.3/3.1.4). Fallback MSI-X → MSI → INTx → Fast Polling; `MSI=0/1/2`. Code derived from msi4nt (MPL-2.0, `src/msixcore.h`, `LICENSE-MPL`). See [MSI-X and MSI](#msi-x-and-msi).
+  - Tested on NT 3.51 (MPS HAL, 2 CPUs) and XP x64 SP1 with the QEMU test hooks `QEMU_ICHIDE_MSI=1` / `QEMU_SDHCI_MSI=1` (`tests/qemu`): every controller alone on its line takes MSI-X (NVMe) or MSI (AHCI, SDHCI, IDE native mode), functions on one line keep INTx. See [TESTS.TXT](TESTS.TXT).
+  - Windows 2000 SP4 (halmacpi): AHCIWIN on the system disk uses MSI; a function ACPI routes onto the line later (SDHCI, IRQ 10 → 11) takes the driver back to INTx, as the watchdog now checks; NVMEWIN uses MSI-X with `MSI=2` (2000's ACPI puts every PCI function on IRQ 11 in QEMU). NT 4.0 SP6 halmps + ntkrnlmp: AHCIWIN MSI and NVMEWIN MSI-X during the boot's disk I/O (the system could not be brought to the desktop: the test image's user mode is NT 4.0 RTM and stops in smss with that kernel, also without these drivers).
+- **x64 test signature:** the 3.5 x64 binaries carry the ages2001 test signature (`2KXP\ages2001test.cer`); the RDC nvmewin certificate of 3.4 could not be used for this build. XP x64 and Server 2003 x64 do not check it; Vista and later x64 need Test Mode and that certificate.
+- **Build:** the 3.5 binaries are built with MinGW-w64 (`mkdrv` cross build) instead of WDK 7.1. The x86 cross build is now in the repository: `tools\mingw\mkdrv.sh` with its `memset`/`memcpy`/`memcmp` helper, import library generator and header preludes (see [Building from source](#building-from-source)).
+- **Faster command set-up (measured on an emulated PCIe 5.0 x4 SSD, see [Performance](#performance)):** `ScsiPortGetPhysicalAddress` walks the request's scatter/gather list from its start on every call, so a PRP list built page by page cost time quadratic in the pages of a request (14% of the CPU at 2 MB reads). Buffers ScsiPort mapped into system space are now looked up page by page with `MmGetPhysicalAddress` (checked against ScsiPort's address of the first page; 2000/XP/x64), physically contiguous runs are taken with one call, and the MinGW build's `memset`/`memcpy` work 8 bytes at a time. 1 MB reads +28%, 2 MB +31%, 4 KB random +3% at the same CPU speed.
+- `tools/rdbench.c` (`rdbench.exe` in the release, x86 and x64): sequential or random throughput of a whole disk with N requests in flight, with the system's CPU time.
 
 ### 3.4 — 2026-11-29
 
@@ -760,7 +826,7 @@ The RDC NVMe driver for Windows, AHCINT, IDENT and MMCSDNT are one family: the s
 
 ## License
 
-This project is licensed under the **3-Clause BSD License**; see the [LICENSE](LICENSE) file. Copyright (c) 2025 Dominik Behr (nvme2k), 2026 ages2001 (NVMENT).
+This project is licensed under the **3-Clause BSD License**; see the [LICENSE](LICENSE) file. Copyright (c) 2025 Dominik Behr (nvme2k), 2026 ages2001 (NVMEWIN).
 
 `NVMEWVSD.VXD` and its sources (`src\9X\vsd`, `tests\vsd`), which come from xHCI98, are under the same 3-Clause BSD License as the rest of the tree. Copyright (c) 2026 Retro Driver Consortium. Original author: Yeo Kheng Meng.
 
@@ -768,10 +834,10 @@ This project is licensed under the **3-Clause BSD License**; see the [LICENSE](L
 
 ## Credits
 
-Based on NVMENT by Atakan Gesmeli
+Based on NVMEWIN by Atakan Gesmeli
 
 
-- **DominBear (Dominik Behr)** for [nvme2k](https://github.com/techomancer/nvme2k), the project on which NVMENT was based
+- **DominBear (Dominik Behr)** for [nvme2k](https://github.com/techomancer/nvme2k), the project on which NVMEWIN was based
 - Ray Hinchliffe for build contributions and extensive testing of nvme2k
 - SweetLow for taking it even further into the realm of insanity aka win9x ([nvme9x](https://github.com/LordOfMice/Tools))
 - infuscomus for porting the sibling drivers to x64

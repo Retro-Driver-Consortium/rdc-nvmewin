@@ -3,7 +3,7 @@
  * and 95 that lets large requests reach the NVMe miniport whole (README.md,
  * "Large requests on Windows 98 SE, Me and 95").
  *
- * On a physical DCB whose port is nvmew9x it inserts a calldown entry
+ * On a physical DCB whose port is nvmewin it inserts a calldown entry
  * above SCSIPORT.PDR that demands everything SCSIPORT.PDR demanded but
  * DCB_dmd_phys_sgd, so IOS's criteria routine no longer cuts a request at
  * 512 KiB or 17 runs; in exchange it builds the physical list SCSIPORT.PDR
@@ -22,7 +22,7 @@
  *
  * From xHCI98's S98VSD.VXD, version 3.6.0.0
  * (https://github.com/yeokm1/xhci98, src/vsd/vsd.c, commit
- * 044021d0178de83f8c6b0818bc3aa1ecc10cc2f5). This layer claims NVMEW9X.
+ * 044021d0178de83f8c6b0818bc3aa1ecc10cc2f5). This layer claims NVMEWIN.
  * "Record 30" is xHCI98's design record for the layer
  * (docs/contributing/design/30-win9x-large-requests-vsd.md there); a
  * section with no record named is its.

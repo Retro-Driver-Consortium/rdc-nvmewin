@@ -1,5 +1,5 @@
 /*
- * Intel Volume Management Device (VMD) domain access, shared by AHCINT and
+ * Intel Volume Management Device (VMD) domain access, shared by AHCIWIN and
  * the RDC NVMe driver for Windows (the same file in both). Included by one source file of a driver,
  * after the miniport headers (the types alone come with the driver's own
  * header). The driver fills VMD_DOMAIN's callbacks:
@@ -209,7 +209,7 @@ VmdEndpointBars(IN PVMD_DOMAIN D, IN PUCHAR Cfg, IN OUT PVMD_WALK W)
 }
 
 /* Depth-first walk of one bus of the domain. Assign: buses and windows
-   given out (to every device, so that AHCINT and the NVMe miniport, whichever comes
+   given out (to every device, so that AHCIWIN and the NVMe miniport, whichever comes
    first, lay the domain out the same way); otherwise the set-up found is
    checked for the functions the driver takes. */
 static BOOLEAN

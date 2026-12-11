@@ -1,5 +1,5 @@
 // handling NVME completions
-#include "nvment.h"
+#include "nvmewin.h"
 #include "nvmeutil.h"
 
 //
@@ -17,7 +17,7 @@ VOID NvmeProcessGetLogPageCompletion(IN PHW_DEVICE_EXTENSION DevExt, IN USHORT s
     Srb = NvmeGetSrbFromCommandId(DevExt, commandId);
 
     if (!Srb) {
-#ifdef NVMENT_DBG
+#ifdef NVMEWIN_DBG
         ScsiDebugPrint(0, "RDC NVMe driver for Windows: Get Log Page completion - missing Srb!\n");
 #endif
         // we can use prpPageIndex to free the log page so we dont leak them
@@ -26,7 +26,7 @@ VOID NvmeProcessGetLogPageCompletion(IN PHW_DEVICE_EXTENSION DevExt, IN USHORT s
         srbExt = (PNVME_SRB_EXTENSION)Srb->SrbExtension;
         prpPageIndex = srbExt->PrpListPage;
 
-#ifdef NVMENT_DBG
+#ifdef NVMEWIN_DBG
         ScsiDebugPrint(0, "RDC NVMe driver for Windows: GetLogPageCpl - CID=%04X PRP=%u Status=0x%04X\n",
                        commandId, prpPageIndex, status);
 #endif
@@ -92,7 +92,7 @@ VOID NvmeProcessGetLogPageCompletion(IN PHW_DEVICE_EXTENSION DevExt, IN USHORT s
 
             if (status != NVME_SC_SUCCESS || !prpBuffer) {
                 // Command failed
-#ifdef NVMENT_DBG
+#ifdef NVMEWIN_DBG
                 ScsiDebugPrint(0, "RDC NVMe driver for Windows: FAILED Log Page completion for SRB_FUNCTION_IO_CONTROL 0x%02X\n", Srb->Function);
 #endif
                 sendCmdOut->cBufferSize = 0;
@@ -120,7 +120,7 @@ VOID NvmeProcessGetLogPageCompletion(IN PHW_DEVICE_EXTENSION DevExt, IN USHORT s
 
                     srbControl->ReturnCode = 0;
                     Srb->SrbStatus = SRB_STATUS_SUCCESS;
-#ifdef NVMENT_DBG
+#ifdef NVMEWIN_DBG
             ScsiDebugPrint(0, "RDC NVMe driver for Windows: Get Log Page completion for SRB_FUNCTION_IO_CONTROL/IOCTL_SCSI_MINIPORT_READ_SMART_ATTRIBS 0x%02X\n", Srb->Function);
 #endif
             } else {
@@ -128,7 +128,7 @@ VOID NvmeProcessGetLogPageCompletion(IN PHW_DEVICE_EXTENSION DevExt, IN USHORT s
             }
         } else {
             // Unknown request type for Get Log Page
-#ifdef NVMENT_DBG
+#ifdef NVMEWIN_DBG
             ScsiDebugPrint(0, "RDC NVMe driver for Windows: Get Log Page completion for unknown SRB function 0x%02X\n", Srb->Function);
 #endif
             Srb->SrbStatus = SRB_STATUS_ERROR;
@@ -223,7 +223,7 @@ VOID NvmeProcessUserExtensionCompletion(
     ULONG copySize;
     ULONG dataOffset;
 
-#ifdef NVMENT_DBG
+#ifdef NVMEWIN_DBG
     ScsiDebugPrint(0, "RDC NVMe driver for Windows: User extension completion - CID=%04X Status=0x%04X DW0=%08X DW1=%08X\n",
                    commandId, status, cqEntry->DW0, cqEntry->DW1);
 #endif
@@ -254,13 +254,13 @@ VOID NvmeProcessUserExtensionCompletion(
 
             if (Srb->DataTransferLength >= NVME_PAGE_SIZE) {
                 memcpy(Srb->DataBuffer, prpBuffer, copySize);
-#ifdef NVMENT_DBG
+#ifdef NVMEWIN_DBG
                 ScsiDebugPrint(0, "RDC NVMe driver for Windows: Direct SCSI 0xB5 completed - copied %u bytes\n", copySize);
 #endif
                 Srb->SrbStatus = SRB_STATUS_SUCCESS;
             } else {
                 copySize = 0;
-#ifdef NVMENT_DBG
+#ifdef NVMEWIN_DBG
                 ScsiDebugPrint(0, "RDC NVMe driver for Windows: ERROR - Direct SCSI buffer too small! DataTransferLength=%u\n",
                                Srb->DataTransferLength);
 #endif
@@ -291,7 +291,7 @@ VOID NvmeProcessUserExtensionCompletion(
             if (Srb->DataTransferLength >= dataOffset + NVME_PAGE_SIZE) {
                 copySize = NVME_PAGE_SIZE;
                 memcpy((PUCHAR)Srb->DataBuffer + dataOffset, prpBuffer, copySize);
-#ifdef NVMENT_DBG
+#ifdef NVMEWIN_DBG
                 ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeMini IO_CONTROL completed - copied %u bytes to offset %u (TotalLen=%u, Length=%u)\n",
                                copySize, dataOffset, Srb->DataTransferLength, srbControl->Length);
                 ScsiDebugPrint(0, "RDC NVMe driver for Windows: Completion: [%08X %08X %08X %08X]\n",
@@ -304,7 +304,7 @@ VOID NvmeProcessUserExtensionCompletion(
             } else {
                 // Buffer too small, shouldn't happen
                 copySize = 0;
-#ifdef NVMENT_DBG
+#ifdef NVMEWIN_DBG
                 ScsiDebugPrint(0, "RDC NVMe driver for Windows: ERROR - NvmeMini buffer too small! DataTransferLength=%u dataOffset=%u\n",
                                Srb->DataTransferLength, dataOffset);
 #endif
@@ -324,7 +324,7 @@ VOID NvmeProcessUserExtensionCompletion(
             PSRB_IO_CONTROL srbControl = (PSRB_IO_CONTROL)Srb->DataBuffer;
             srbControl->ReturnCode = 1;  // Error
         }
-#ifdef NVMENT_DBG
+#ifdef NVMEWIN_DBG
         ScsiDebugPrint(0, "RDC NVMe driver for Windows: user extension command failed with NVMe status 0x%04X\n", status);
 #endif
     }
@@ -391,12 +391,12 @@ BOOLEAN NvmeProcessAdminCompletion(IN PHW_DEVICE_EXTENSION DevExt)
         // Increment completion queue head
         Queue->CompletionQueueHead++;
 
-#ifdef NVMENT_DBG_CMD
+#ifdef NVMEWIN_DBG_CMD
         ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeProcessAdminCompletion - CID=%04X Status=0x%04X SQHead=%d\n",
                        commandId, status, Queue->SubmissionQueueHead);
 #endif
         if (commandId == ADMIN_CID_SHUTDOWN_DELETE_SQ || commandId == ADMIN_CID_SHUTDOWN_DELETE_CQ) {
-#ifdef NVMENT_DBG
+#ifdef NVMEWIN_DBG
             if (status != NVME_SC_SUCCESS) {
                 ScsiDebugPrint(0, "RDC NVMe driver for Windows: SHUTDOWN_DELETE_%s failed with status 0x%04X\n",
                                commandId == ADMIN_CID_SHUTDOWN_DELETE_SQ ? "SQ" : "CQ", status);
@@ -445,7 +445,7 @@ BOOLEAN NvmeProcessAdminCompletion(IN PHW_DEVICE_EXTENSION DevExt)
                 break;
 
             default:
-#ifdef NVMENT_DBG
+#ifdef NVMEWIN_DBG
                 ScsiDebugPrint(0, "RDC NVMe driver for Windows: unknown admin CID %04X\n", commandId);
 #endif
                 break;
@@ -474,7 +474,7 @@ static BOOLEAN NvmeProcessIoQueue(IN PHW_DEVICE_EXTENSION DevExt, IN PNVME_QUEUE
     ULONG queueIndex;
     ULONG expectedPhase;
 
-#ifdef NVMENT_DBG_EXTRA
+#ifdef NVMEWIN_DBG_EXTRA
     if (DevExt->TotalRequests) {
         ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeProcessIoCompletion called\n");
     }
@@ -509,7 +509,7 @@ static BOOLEAN NvmeProcessIoQueue(IN PHW_DEVICE_EXTENSION DevExt, IN PNVME_QUEUE
             DevExt->CurrentQueueDepth--;
         }
 
-#ifdef NVMENT_DBG_EXTRA
+#ifdef NVMEWIN_DBG_EXTRA
         ScsiDebugPrint(0, "RDC NVMe driver for Windows: I/O completion found! QueueIdx=%d Phase=%d\n", queueIndex, expectedPhase);
 #endif
 
@@ -523,7 +523,7 @@ static BOOLEAN NvmeProcessIoQueue(IN PHW_DEVICE_EXTENSION DevExt, IN PNVME_QUEUE
         // Increment completion queue head
         Queue->CompletionQueueHead++;
 
-#ifdef NVMENT_DBG_CMD
+#ifdef NVMEWIN_DBG_CMD
         ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeProcessIoCompletion - CID=%d Status=0x%04X SQHead=%d\n",
                        commandId, status, Queue->SubmissionQueueHead);
 #endif
@@ -536,12 +536,12 @@ static BOOLEAN NvmeProcessIoQueue(IN PHW_DEVICE_EXTENSION DevExt, IN PNVME_QUEUE
         }
 
         if (Srb == NULL) {
-#ifdef NVMENT_DBG
+#ifdef NVMEWIN_DBG
             ScsiDebugPrint(0, "RDC NVMe driver for Windows: ERROR - Got NULL SRB for CID=%04X! This should not happen.\n", commandId);
 #endif
             // Clear non-tagged flag to prevent driver from getting stuck
             if (commandId & CID_NON_TAGGED_FLAG) {
-#ifdef NVMENT_DBG
+#ifdef NVMEWIN_DBG
                 ScsiDebugPrint(0, "RDC NVMe driver for Windows: Clearing NonTaggedInFlight flag for orphaned CID\n");
 #endif
             }
@@ -550,7 +550,7 @@ static BOOLEAN NvmeProcessIoQueue(IN PHW_DEVICE_EXTENSION DevExt, IN PNVME_QUEUE
 
             // Validate SRB before processing
             if (Srb->SrbStatus != SRB_STATUS_PENDING) {
-#ifdef NVMENT_DBG
+#ifdef NVMEWIN_DBG
                 ScsiDebugPrint(0, "RDC NVMe driver for Windows: ERROR - SRB CID=%d has invalid status 0x%02X (expected PENDING=0x%02X)\n",
                                commandId, Srb->SrbStatus, SRB_STATUS_PENDING);
                 ScsiDebugPrint(0, "RDC NVMe driver for Windows:        This suggests DOUBLE COMPLETION! SRB=%p\n", Srb);
@@ -560,14 +560,14 @@ static BOOLEAN NvmeProcessIoQueue(IN PHW_DEVICE_EXTENSION DevExt, IN PNVME_QUEUE
             }
 
             if (Srb->Function != SRB_FUNCTION_EXECUTE_SCSI && Srb->Function != SRB_FUNCTION_FLUSH) {
-#ifdef NVMENT_DBG
+#ifdef NVMEWIN_DBG
                 ScsiDebugPrint(0, "RDC NVMe driver for Windows: ERROR - SRB CID=%d has invalid function 0x%02X\n",
                                commandId, Srb->Function);
 #endif
             }
 
             if (!Srb->SrbExtension) {
-#ifdef NVMENT_DBG
+#ifdef NVMEWIN_DBG
                 ScsiDebugPrint(0, "RDC NVMe driver for Windows: ERROR - SRB CID=%d has NULL SrbExtension!\n", commandId);
 #endif
                 // Skip this completion, continue to next completion
@@ -576,7 +576,7 @@ static BOOLEAN NvmeProcessIoQueue(IN PHW_DEVICE_EXTENSION DevExt, IN PNVME_QUEUE
 
             // Get SRB extension for PRP list cleanup
             srbExt = (PNVME_SRB_EXTENSION)Srb->SrbExtension;
-#ifdef NVMENT_W9X
+#ifdef NVMEWIN_W9X
             // A read through the bounce buffer: the data to the caller's buffer
             if (srbExt->Bounced && status == NVME_SC_SUCCESS && DevExt->XBounce != NULL &&
                 (Srb->SrbFlags & SRB_FLAGS_DATA_IN)) {
@@ -601,7 +601,7 @@ static BOOLEAN NvmeProcessIoQueue(IN PHW_DEVICE_EXTENSION DevExt, IN PNVME_QUEUE
                 // Command failed - auto-sense data from the NVMe status
                 NvmeSetSenseFromStatus(DevExt, Srb, status);
 
-#ifdef NVMENT_DBG
+#ifdef NVMEWIN_DBG
                 ScsiDebugPrint(0, "RDC NVMe driver for Windows: I/O command failed - CID=%d NVMe Status=0x%02X\n",
                                commandId, status);
 #endif
