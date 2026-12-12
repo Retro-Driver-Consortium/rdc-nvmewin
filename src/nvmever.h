@@ -6,8 +6,8 @@
 #ifndef _NVMEVER_H_
 #define _NVMEVER_H_
 
-#define NVMEWIN_VER_NUM              3,5,0,0
-#define NVMEWIN_VER_STR              "3.5"
-#define NVMEWIN_VER_FILE_STR         "3.5.0.0"
+#define NVMEWIN_VER_NUM              3,6,0,0
+#define NVMEWIN_VER_STR              "3.6"
+#define NVMEWIN_VER_FILE_STR         "3.6.0.0"
 
 #endif

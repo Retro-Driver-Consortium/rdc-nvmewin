@@ -1,0 +1,66 @@
+; nvmewin.inf
+; Windows 95 / 98 / Me installation file for the RDC NVMe driver for Windows
+;
+; nvme2k by DominBear (Dominik Behr), https://github.com/techomancer/nvme2k
+; NVMENT by ages2001, based on nvme2k
+; Copyright (c) 2025-2026 Dominik Behr, 2026 ages2001
+
+[Version]
+Signature="$CHICAGO$"
+Class=SCSIAdapter
+ClassGUID={4D36E97B-E325-11CE-BFC1-08002BE10318}
+Provider=%ProviderString%
+DriverVer=12/12/2026,3.6.0.0
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,
+
+[SourceDisksFiles]
+NVMEWIN.MPD = 1
+NVMEWVSD.VXD = 1
+
+[Manufacturer]
+%VendorString%=NVMe_Models
+
+[NVMe_Models]
+%NVMe.DeviceDesc% = NVMe_Inst, PCI\CC_010802
+%NVMe.DeviceDesc% = NVMe_Inst, PCI\VEN_8086&DEV_201D
+%NVMe.DeviceDesc% = NVMe_Inst, PCI\VEN_8086&DEV_28C0
+%NVMe.DeviceDesc% = NVMe_Inst, PCI\VEN_8086&DEV_28C1
+%NVMe.DeviceDesc% = NVMe_Inst, PCI\VEN_8086&DEV_467F
+%NVMe.DeviceDesc% = NVMe_Inst, PCI\VEN_8086&DEV_4C3D
+%NVMe.DeviceDesc% = NVMe_Inst, PCI\VEN_8086&DEV_A77F
+%NVMe.DeviceDesc% = NVMe_Inst, PCI\VEN_8086&DEV_7D0B
+%NVMe.DeviceDesc% = NVMe_Inst, PCI\VEN_8086&DEV_AD0B
+%NVMe.DeviceDesc% = NVMe_Inst, PCI\VEN_8086&DEV_9A0B
+%NVMe.DeviceDesc% = NVMe_Inst, PCI\VEN_8086&DEV_B60B
+%NVMe.DeviceDesc% = NVMe_Inst, PCI\VEN_8086&DEV_B06F
+%NVMe.DeviceDesc% = NVMe_Inst, PCI\VEN_8086&DEV_B07F
+%NVMe.DeviceDesc% = NVMe_Inst, PCI\VEN_8086&DEV_D70B
+%NVMe.DeviceDesc% = NVMe_Inst, PCI\VEN_8086&DEV_D73B
+
+[NVMe_Inst]
+CopyFiles = NVMe_CopyFiles
+AddReg = IOS, NVMe_AddReg_9x
+
+[NVMe_CopyFiles]
+NVMEWIN.MPD
+; IOS layer for requests over 63 KiB (98 SE, Me, 95); IOS loads every
+; .VXD of IOSUBSYS at start, so the file is all it needs
+NVMEWVSD.VXD
+
+[IOS]
+HKR,,DevLoader,,*IOS
+HKR,,DontLoadIfConflict,,"Y"
+
+[NVMe_AddReg_9x]
+HKR,,PortDriver,,NVMEWIN.MPD
+
+[Strings]
+ProviderString = "Retro Driver Consortium"
+VendorString = "Standard NVM Express Controller"
+NVMe.DeviceDesc = "NVMe Storage Controller (RDC)"
+DiskName = "RDC NVMe driver for Windows installation disk"

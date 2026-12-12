@@ -39,7 +39,7 @@ typedef struct {
     UCHAR HpPciDsnState;
     BOOLEAN HpPciBaseIdsValid;
     PUCHAR VmdChildCfg;
-#ifdef NVMENT_W9X
+#ifdef NVMEWIN_W9X
     BOOLEAN HpPciViaPorts, HpPciWriteRefused;
 #else
     ULONG HpPciConfig[1024];
@@ -49,7 +49,7 @@ typedef struct {
 
 /* PCI MODEL */
 #ifndef TIMED_RECOVERY
-#ifdef NVMENT_W9X
+#ifdef NVMEWIN_W9X
 #define NVME_RECOVERY_PCI(d) ((d)->HpPciViaPorts || (d)->VmdChildCfg)
 #else
 #define NVME_RECOVERY_PCI(d) (TRUE)
@@ -67,7 +67,7 @@ static const ULONG moved_bar = 0xd0000004;
 
 static ULONG ReadPciConfigDword(PHW_DEVICE_EXTENSION d, ULONG offset)
 {
-#if defined(TIMED_RECOVERY) || defined(NVMENT_W9X)
+#if defined(TIMED_RECOVERY) || defined(NVMEWIN_W9X)
     assert(NVME_RECOVERY_PCI(d));
 #endif
 #ifdef TIMED_RECOVERY
@@ -89,7 +89,7 @@ static void WritePciConfigWord(PHW_DEVICE_EXTENSION d, ULONG offset, USHORT valu
     ++writes;
 }
 
-#ifdef NVMENT_W9X
+#ifdef NVMEWIN_W9X
 typedef struct {
     union {
         ULONG AsULONG;
@@ -155,7 +155,7 @@ static ULONG GetPciConfig(PHW_DEVICE_EXTENSION d, ULONG bus, ULONG slot, void *b
 
 static void ScsiDebugPrint(int level, const char *format, ...)
 {
-#ifdef NVMENT_W9X
+#ifdef NVMEWIN_W9X
     assert(!masked && address == saved_address);
     if (strstr(format, "write refused")) {
         assert(level == 1);
@@ -176,7 +176,7 @@ static void init_pci(PHW_DEVICE_EXTENSION d, BOOLEAN extended)
     memset(config, 0, sizeof(config));
     writes = degraded = 0;
     config_length = extended ? sizeof(config) : 0x100;
-#ifdef NVMENT_W9X
+#ifdef NVMEWIN_W9X
     d->HpPciViaPorts = TRUE;
     address = saved_address;
     refused = dropped_selector_bits = 0;
@@ -252,7 +252,7 @@ int main(void)
     assert(NvmePciIdentityMatches(&d) && degraded == 1);
     config[subsystem] ^= 1;
     assert(!NvmeFencePci(&d) && !writes);
-#ifdef NVMENT_W9X
+#ifdef NVMEWIN_W9X
     assert(!NvmeAccessPciPorts(&d, PCI_COMMAND_OFFSET, 2, PciPortWrite, 0));
     assert(!NvmeAccessPciPorts(&d, PCI_BASE_ADDRESS_0, 4, PciPortWrite, 0));
     assert(refused == 1 && address == saved_address && !masked);
@@ -274,7 +274,7 @@ int main(void)
     config[command] |= PCI_ENABLE_BUS_MASTER;
     fence_relocated(&d);
 
-#ifdef NVMENT_W9X
+#ifdef NVMEWIN_W9X
     assert(NvmeProbeRecoveryPci(&d) == FALSE);
     assert(!NvmeAccessPciPorts(&d, PCI_BASE_ADDRESS_0, 4, PciPortWrite, d.HpPciBar0));
     config[bar0] = 4;
@@ -290,7 +290,7 @@ int main(void)
     assert(!NvmeFencePci(&d) && writes == 2);
 
     init(&d, TRUE);
-#ifdef NVMENT_W9X
+#ifdef NVMEWIN_W9X
     d.HpPciViaPorts = FALSE;
 #endif
     d.VmdChildCfg = (PUCHAR)config;

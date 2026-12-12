@@ -5,7 +5,7 @@ rem requests on Windows 98 SE, Me and 95"). Run on a Windows host (cmd), not
 rem on the 9x build machine: Open Watcom 2 and Python do not run there.
 rem
 rem   (none)  the release image: obj\NVMEWVSD.VXD
-rem           stage in releases\rdc-nvmewin-3.4\9X
+rem           stage in releases\rdc-nvmewin-<version>\WIN9X
 rem   qemu    the image that writes what it does to QEMU's debug console
 rem           (port 0E9h): obj\qemu\NVMEWVSD.VXD; for tests, never shipped
 rem

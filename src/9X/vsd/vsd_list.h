@@ -49,6 +49,8 @@ typedef struct VSD_RUN {
 
 /* The page-table entry bits read (the 386 PTE). */
 #define VSD_PTE_PRESENT     0x00000001UL
+#define VSD_PTE_WRITE       0x00000002UL
+#define VSD_PTE_USER        0x00000004UL
 #define VSD_PTE_FRAME       0xFFFFF000UL
 
 /* Results of VsdBuild; VSD_OK = 0. Each refusal is counted by its value. */
@@ -155,5 +157,60 @@ int VsdNoDataFunc(unsigned func);
 /* flags: IOR_flags; count: IOR_xfer_count; func: IOR_func; srbLen: the
  * SRB's DataTransferLength when IORF_SRB_VALID is set, else ignored. */
 int VsdPlan(VSD_U32 flags, VSD_U32 count, unsigned func, VSD_U32 srbLen);
+
+/* Build only the two fixed, read-only diagnostic commands. */
+unsigned VsdDiagCdb(unsigned char *cdb, int snapshot, unsigned lun);
+int VsdDiagValid(const unsigned char *data, unsigned bytes, int snapshot);
+#define VSD_IORS_SUCCESS_WITH_ECC 0x02
+#define VSD_IORS_CMD_IN_PROGRESS  0x12
+#define VSD_SRB_SUCCESS           0x01
+#define VSD_SRB_AUTOSENSE_VALID   0x80
+struct NVME_VSD_DIAG_REPLY;
+void VsdDiagPut32(unsigned char *out, unsigned value);
+unsigned VsdDiagFail(struct NVME_VSD_DIAG_REPLY *reply, unsigned stage, unsigned reason,
+                     unsigned opcode, unsigned detail);
+/* Only for the VSD's own pass-through requests after the IOS callback. */
+unsigned VsdDiagResult(struct NVME_VSD_DIAG_REPLY *reply, int snapshot, unsigned ior,
+                       unsigned srb, unsigned scsi, const unsigned char *sense,
+                       unsigned senseBytes, const unsigned char *data,
+                       unsigned transferred, int sameDisk);
+int VsdDiagBuffers(VSD_U32 in, VSD_U32 inBytes, VSD_U32 out, VSD_U32 outBytes,
+                   VSD_U32 returned, VSD_U32 overlapped);
+int VsdDiagUserPages(const VSD_IO *io, VSD_U32 addr, unsigned bytes, int write);
+
+#define VSD_DIAG_CLAIMS       256
+/* IOS AEP_2_SECS ticks. Allow the application's two-command scan to finish. */
+#define VSD_DIAG_LEASE_TICKS  8
+
+typedef struct VSD_CLAIM_ENTRY {
+    VSD_U32 Dcb;
+    VSD_U32 Generation;
+} VSD_CLAIM_ENTRY;
+
+typedef struct VSD_DIAG_OWNER {
+    VSD_U32 Device;
+    VSD_U32 Process;
+    VSD_U32 Token;   /* zero when free */
+    VSD_U32 Started;
+} VSD_DIAG_OWNER;
+
+VSD_U32 VsdDiagNextId(VSD_U32 *sequence);
+VSD_U32 VsdDiagClaim(VSD_CLAIM_ENTRY *claims, VSD_U32 dcb, VSD_U32 generation);
+void VsdDiagUnclaim(VSD_CLAIM_ENTRY *claims, VSD_U32 dcb);
+int VsdDiagAcquire(VSD_DIAG_OWNER *owner, VSD_U32 device, VSD_U32 process,
+                   VSD_U32 token, VSD_U32 now);
+int VsdDiagOwns(const VSD_DIAG_OWNER *owner, VSD_U32 device, VSD_U32 process);
+int VsdDiagToken(const VSD_DIAG_OWNER *owner, VSD_U32 device, VSD_U32 process,
+                 VSD_U32 token);
+int VsdDiagExpired(const VSD_DIAG_OWNER *owner, VSD_U32 now);
+
+#define VSD_DIAG_IO_PENDING    0
+#define VSD_DIAG_IO_DONE       1
+#define VSD_DIAG_IO_ABANDONED  2
+
+/* Caller serializes each transition. A true result transfers the
+ * allocation to the caller for deallocation. */
+int VsdDiagIoComplete(int *state);
+int VsdDiagIoAbandon(int *state);
 
 #endif

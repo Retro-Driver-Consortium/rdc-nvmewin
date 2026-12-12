@@ -29,7 +29,7 @@ ILB VsdIlb = { 0 };
 /* The layer's name in IOS's 16 bytes. */
 DRP VsdDrp = {
     "XXXXXXXX", DRP_VSD_9, (PVOID)VsdAer, (PVOID)&VsdIlb,
-    "NVMEWVSD        ", 1, 0, 0
+    "NVMEWVSD        ", 1, DRP_FC_2_SECS, 0
 };
 
 VSD_DDB NVMEWVSD_DDB = {
@@ -43,5 +43,8 @@ VSD_DDB NVMEWVSD_DDB = {
 };
 
 VSD_COUNTS VsdCounts = { 0 };
+VSD_DIAG VsdDiag = { 0 };
+VSD_CLAIM_ENTRY VsdDiagClaims[VSD_DIAG_CLAIMS] = { { 0, 0 } };
+ULONG VsdClaimSequence = 0;
 
-const char VsdStamp[] = "NVMEWVSD.VXD " NVMENT_VER_STR;
+const char VsdStamp[] = "NVMEWVSD.VXD " NVMEWIN_VER_STR;

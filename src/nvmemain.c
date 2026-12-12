@@ -1,12 +1,19 @@
 //
 // SCSI Miniport Driver for Windows 2000
+// Copyright (c) 2026, Yeo Kheng Meng (Stor98)
+// Windows 9x/NT4 port and changes (nvme9x/nvment): Copyright (c) SweetLow
 //
 
 #include "nvmewin.h"
 #include "nvmeutil.h"
+#ifdef NVMEWIN_W9X
+#include "nvmebar.h"
+#include "nvmesplit9x.h"
+#endif
 #if !defined(NVMEWIN_W9X)
 #include "msixcore.h"                   // MSI-X / MSI code (MPL-2.0, from msi4nt)
 static VOID NvmeMsiProbe(IN PHW_DEVICE_EXTENSION DevExt, IN PCHAR Args, IN UCHAR Line);
+static VOID NvmeMsiDisarm(IN PHW_DEVICE_EXTENSION DevExt);
 #endif
 
 // The crash dump / hibernation stack calls DriverEntry without a driver object
@@ -43,6 +50,22 @@ static UCHAR NvmeHotPlugLevel(IN PCHAR Args)
 // hal.dll, every NT version; KIRQL and KAFFINITY as UCHAR and ULONG
 ULONG __stdcall HalGetInterruptVector(INTERFACE_TYPE InterfaceType, ULONG BusNumber, ULONG BusInterruptLevel,
                                       ULONG BusInterruptVector, PUCHAR Irql, PULONG Affinity);
+
+static ULONG NvmeCurrentCpu(VOID)
+{
+    ULONG cpu;
+
+    // KPCR.Number on x86 NT 3.x/4.0
+#if defined(__GNUC__)
+    __asm__ volatile("movzbl %%fs:0x51, %0" : "=a"(cpu));
+#else
+    __asm {
+        movzx eax, byte ptr fs:[51h]
+        mov cpu, eax
+    }
+#endif
+    return cpu;
+}
 #endif
 
 #if defined(NVMEWIN_NT31_COMPAT) && !defined(NVMEWIN_W9X)
@@ -117,6 +140,7 @@ NvmeMapPhysToLinear(ULONG PhysAddr, ULONG nBytes, ULONG Flags)
 #endif
 
 #include "vmmreg.h"
+#include "nvmecm9x.h"
 #define NVMEWIN_VMM_REGKEY "Software\\RDC\\NVMEWIN"
 
 // CAP readable and VS a 1.x/2.x version: an NVMe controller answers there
@@ -166,6 +190,7 @@ NvmeCopyPageTable(ULONG LinPgNum, ULONG nPages, PULONG PageBuf, ULONG Flags)
 static struct {
     ULONG Bus;
     ULONG Slot;
+    PHW_DEVICE_EXTENSION Owner;
 } g_Claimed[NVMEWIN_MAX_CONTROLLERS];
 static ULONG g_ClaimedCount;
 
@@ -178,12 +203,24 @@ static BOOLEAN NvmeIsClaimed(IN ULONG Bus, IN ULONG Slot)
     return FALSE;
 }
 
-static VOID NvmeClaim(IN ULONG Bus, IN ULONG Slot)
+static BOOLEAN NvmeClaim(IN ULONG Bus, IN ULONG Slot, IN PHW_DEVICE_EXTENSION Owner)
 {
-    if (g_ClaimedCount < NVMEWIN_MAX_CONTROLLERS && !NvmeIsClaimed(Bus, Slot)) {
-        g_Claimed[g_ClaimedCount].Bus = Bus;
-        g_Claimed[g_ClaimedCount].Slot = Slot;
-        g_ClaimedCount++;
+    if (g_ClaimedCount >= NVMEWIN_MAX_CONTROLLERS || NvmeIsClaimed(Bus, Slot)) return FALSE;
+    g_Claimed[g_ClaimedCount].Bus = Bus;
+    g_Claimed[g_ClaimedCount].Slot = Slot;
+    g_Claimed[g_ClaimedCount].Owner = Owner;
+    g_ClaimedCount++;
+    return TRUE;
+}
+
+static VOID NvmeUnclaim(IN ULONG Bus, IN ULONG Slot, IN PHW_DEVICE_EXTENSION Owner)
+{
+    ULONG i;
+    for (i = 0; i < g_ClaimedCount; i++) {
+        if (g_Claimed[i].Bus == Bus && g_Claimed[i].Slot == Slot && g_Claimed[i].Owner == Owner) {
+            g_Claimed[i] = g_Claimed[--g_ClaimedCount];
+            return;
+        }
     }
 }
 #endif
@@ -581,7 +618,7 @@ ULONG DriverEntry(IN PVOID DriverObject, IN PVOID Argument2)
 #if (_WIN32_WINNT >= 0x500)
     if (!g_DumpMode && status == 0) {
         NvmeHookDeviceControl(DriverObject);
-        NvmeHookPnp(DriverObject);
+        NvmeHookPnp(DriverObject, Argument2);
     }
 #endif
 #ifdef NVMEWIN_DBG
@@ -589,6 +626,323 @@ ULONG DriverEntry(IN PVOID DriverObject, IN PVOID Argument2)
 #endif
     return status;
 }
+
+#ifdef NVMEWIN_W9X
+static PACCESS_RANGE NvmePortRange9x(IN PPORT_CONFIGURATION_INFORMATION ConfigInfo)
+{
+    if (ConfigInfo->AccessRanges == NULL || ConfigInfo->NumberOfAccessRanges == 0) return NULL;
+    return &(*ConfigInfo->AccessRanges)[0];
+}
+
+static BOOLEAN NvmeReadConfig9x(IN PHW_DEVICE_EXTENSION DevExt, OUT PULONG Header, IN ULONG Length)
+{
+    ULONG bytes = GetPciConfig(DevExt, DevExt->BusNumber, DevExt->SlotNumber, Header, Length);
+
+    return (BOOLEAN)(bytes == Length && NvmePciFunctionPresent(bytes, Header[0]) &&
+                     (USHORT)Header[0] == DevExt->VendorId && (USHORT)(Header[0] >> 16) == DevExt->DeviceId);
+}
+
+static BOOLEAN NvmeWriteConfig9x(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Offset,
+                                IN PVOID Value, IN ULONG Size)
+{
+    return (BOOLEAN)(ScsiPortSetBusDataByOffset(DevExt, PCIConfiguration, DevExt->BusNumber,
+                                               DevExt->SlotNumber, Value, Offset, Size) == Size);
+}
+
+static BOOLEAN NvmeReadCommand9x(IN PHW_DEVICE_EXTENSION DevExt, OUT PUSHORT Command)
+{
+    ULONG header[NVME_PCI_COMMAND_DWORD + 1] = {0};
+
+    if (DevExt->VmdChildCfg != NULL) {
+        *Command = ReadPciConfigWord(DevExt, PCI_COMMAND_OFFSET);
+        return *Command != 0xFFFF;
+    }
+    if (!NvmeReadConfig9x(DevExt, header, sizeof(header))) return FALSE;
+    *Command = NvmePciHeaderCommand(header);
+    return *Command != 0xFFFF;
+}
+
+static BOOLEAN NvmeSetCommand9x(IN PHW_DEVICE_EXTENSION DevExt, IN USHORT Command)
+{
+    USHORT back;
+    BOOLEAN written = TRUE;
+
+    if (DevExt->VmdChildCfg != NULL) {
+        WritePciConfigWord(DevExt, PCI_COMMAND_OFFSET, Command);
+    } else {
+        written = NvmeWriteConfig9x(DevExt, PCI_COMMAND_OFFSET, &Command, sizeof(Command));
+    }
+    return (BOOLEAN)(NvmeReadCommand9x(DevExt, &back) && NvmePciCommandMatches(Command, back) && written);
+}
+
+static VOID NvmeRestoreCommand9x(IN PHW_DEVICE_EXTENSION DevExt, IN USHORT Command)
+{
+    BOOLEAN restored;
+
+    if (DevExt->HpPciViaPorts) {
+        USHORT back;
+
+        WritePciConfigWord(DevExt, PCI_COMMAND_OFFSET, Command);
+        back = ReadPciConfigWord(DevExt, PCI_COMMAND_OFFSET);
+        restored = (BOOLEAN)(NvmePciCommandMatches(Command, back) &&
+                             !((Command ^ back) & PCI_INTERRUPT_DISABLE));
+    } else {
+        restored = NvmeSetCommand9x(DevExt, Command);
+    }
+    if (!restored) {
+#ifdef NVMEWIN_DBG
+        ScsiDebugPrint(0, "RDC NVMe 9x: PCI command %04X restore failed\n", Command);
+#endif
+    }
+}
+
+// Only call ScsiPort's PCI services from the two startup callbacks. IOS
+// recovery uses the validated raw PCI path.
+static BOOLEAN NvmeEnableStartIntx9x(IN PHW_DEVICE_EXTENSION DevExt, IN BOOLEAN Force)
+{
+    USHORT command = 0xFFFF, portBack = 0xFFFF, rawBack = 0xFFFF;
+    BOOLEAN portWritten = FALSE;
+
+    NvmeReadCommand9x(DevExt, &command);
+    if (!Force && NvmeIntxEnabled9x(command) &&
+        (!DevExt->HpPciViaPorts ||
+         NvmeIntxEnabled9x(ReadPciConfigWord(DevExt, PCI_COMMAND_OFFSET)))) {
+        return TRUE;
+    }
+    if (command != 0xFFFF) {
+        command = (USHORT)(command & ~PCI_INTERRUPT_DISABLE);
+        portWritten = NvmeWriteConfig9x(DevExt, PCI_COMMAND_OFFSET, &command, sizeof(command));
+        NvmeReadCommand9x(DevExt, &portBack);
+        if (DevExt->HpPciViaPorts) rawBack = ReadPciConfigWord(DevExt, PCI_COMMAND_OFFSET);
+        if (NvmeScsiPortIntxVerified9x(portWritten, command, portBack, DevExt->HpPciViaPorts, rawBack)) {
+            return TRUE;
+        }
+    }
+    if (DevExt->HpPciViaPorts) {
+        rawBack = NvmeClearIntxViaPorts9x(DevExt);
+        portBack = 0xFFFF;
+        NvmeReadCommand9x(DevExt, &portBack);
+    }
+#ifdef NVMEWIN_DBG
+    ScsiDebugPrint(0, "RDC NVMe 9x: INTx retry, ScsiPort write=%u Command=%04X, raw Command=%04X\n",
+                   portWritten, portBack, rawBack);
+#endif
+    // The direct readback is authoritative after the port path failed.
+    return (BOOLEAN)NvmeIntxEnabled9x(rawBack);
+}
+
+static BOOLEAN NvmeSizeBar0_9x(IN PHW_DEVICE_EXTENSION DevExt, IN USHORT Command,
+                              IN ULONG Lo, IN ULONG Hi, OUT PULONG MaskLo, OUT PULONG MaskHi)
+{
+    ULONG header[PCI_BASE_ADDRESS_1 / 4 + 1];
+    ULONG ones = 0xFFFFFFFF;
+    BOOLEAN is64 = (BOOLEAN)NvmeBarIs64(Lo);
+    BOOLEAN ok, restored;
+    USHORT off = (USHORT)(Command & ~(PCI_ENABLE_MEMORY_SPACE | PCI_ENABLE_IO_SPACE));
+
+    if (!NvmeSetCommand9x(DevExt, off)) {
+        NvmeRestoreCommand9x(DevExt, Command);
+#ifdef NVMEWIN_DBG
+        ScsiDebugPrint(0, "RDC NVMe 9x: could not verify decode off for BAR0 sizing\n");
+#endif
+        return FALSE;
+    }
+
+    ok = NvmeWriteConfig9x(DevExt, PCI_BASE_ADDRESS_0, &ones, sizeof(ones));
+    if (is64 && !NvmeWriteConfig9x(DevExt, PCI_BASE_ADDRESS_1, &ones, sizeof(ones))) ok = FALSE;
+    if (NvmeReadConfig9x(DevExt, header, sizeof(header))) {
+        *MaskLo = header[PCI_BASE_ADDRESS_0 / 4];
+        *MaskHi = is64 ? header[PCI_BASE_ADDRESS_1 / 4] : 0xFFFFFFFF;
+    } else {
+        ok = FALSE;
+    }
+
+    restored = !is64 || NvmeWriteConfig9x(DevExt, PCI_BASE_ADDRESS_1, &Hi, sizeof(Hi));
+    if (!NvmeWriteConfig9x(DevExt, PCI_BASE_ADDRESS_0, &Lo, sizeof(Lo))) restored = FALSE;
+    if (!NvmeReadConfig9x(DevExt, header, sizeof(header)) || header[PCI_BASE_ADDRESS_0 / 4] != Lo ||
+        (is64 && header[PCI_BASE_ADDRESS_1 / 4] != Hi)) {
+        // Leave decode off if the original BAR address cannot be verified.
+#ifdef NVMEWIN_DBG
+        ScsiDebugPrint(0, "RDC NVMe 9x: BAR0 restore readback failed, decode left off\n");
+#endif
+        return FALSE;
+    }
+    if (!NvmeSetCommand9x(DevExt, Command)) {
+#ifdef NVMEWIN_DBG
+        ScsiDebugPrint(0, "RDC NVMe 9x: PCI command restore failed after BAR0 sizing\n");
+#endif
+        return FALSE;
+    }
+    return (BOOLEAN)(ok && restored);
+}
+
+static BOOLEAN NvmeLocateBar0_9x(IN PHW_DEVICE_EXTENSION DevExt, IN OUT PACCESS_RANGE Range,
+                                 OUT PUSHORT SavedCommand)
+{
+    ULONG header[NVME_PCI_HEADER_SIZE / sizeof(ULONG)];
+    ULONG lo, hi, base, length, maskLo, maskHi;
+    USHORT command, originalCommand;
+    enum NvmeBar0Status status;
+
+    if (!NvmeReadConfig9x(DevExt, header, sizeof(header)) ||
+        !NvmeBarMatch(header + PCI_BASE_ADDRESS_0 / 4, NVME_PCI_BAR_COUNT,
+                      Range->RangeStart.LowPart, Range->RangeStart.HighPart)) {
+#ifdef NVMEWIN_DBG
+        ScsiDebugPrint(0, "RDC NVMe 9x: config header unavailable or resource changed\n");
+#endif
+        return FALSE;
+    }
+    lo = header[PCI_BASE_ADDRESS_0 / 4];
+    hi = header[PCI_BASE_ADDRESS_1 / 4];
+    status = NvmeBar0Address(lo, hi, &base);
+    if (status != NvmeBar0Ok) {
+#ifdef NVMEWIN_DBG
+        ScsiDebugPrint(0, "RDC NVMe 9x: rejected BAR0 %08X %08X (reason %u: 1 I/O, 2 unassigned, 3 above 4GiB, 4 type)\n",
+                       lo, hi, status);
+#endif
+        return FALSE;
+    }
+
+    originalCommand = NvmePciHeaderCommand(header);
+    if (originalCommand == 0xFFFF) return FALSE;
+    length = NvmeBar0PortLength(base, Range->RangeStart.LowPart,
+                                 Range->RangeStart.HighPart, Range->RangeLength, Range->RangeInMemory);
+    if (length == 0) {
+        if (!NvmeSizeBar0_9x(DevExt, originalCommand, lo, hi, &maskLo, &maskHi)) return FALSE;
+        length = NvmeBar0ProbeLength(base, maskLo, maskHi);
+#ifdef NVMEWIN_DBG
+        ScsiDebugPrint(0, "RDC NVMe 9x: BAR0 probe mask %08X%08X, length %08X\n", maskHi, maskLo, length);
+#endif
+    }
+    if (!NvmeBar0LengthValid(base, length)) {
+#ifdef NVMEWIN_DBG
+        ScsiDebugPrint(0, "RDC NVMe 9x: rejected BAR0 %08X length %08X\n", base, length);
+#endif
+        return FALSE;
+    }
+
+    // Hold INTx off until the controller's interrupt mask is in place.
+    command = (USHORT)(originalCommand | PCI_ENABLE_MEMORY_SPACE | PCI_ENABLE_BUS_MASTER |
+                       PCI_INTERRUPT_DISABLE);
+    if (!NvmeSetCommand9x(DevExt, command)) {
+        NvmeRestoreCommand9x(DevExt, originalCommand);
+#ifdef NVMEWIN_DBG
+        ScsiDebugPrint(0, "RDC NVMe 9x: failed to enable BAR0 memory decode and bus mastering\n");
+#endif
+        return FALSE;
+    }
+    Range->RangeStart = ScsiPortConvertUlongToPhysicalAddress(base);
+    Range->RangeLength = length;
+    Range->RangeInMemory = TRUE;
+    *SavedCommand = originalCommand;
+    return TRUE;
+}
+
+
+static BOOLEAN NvmeProgramBar0_9x(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Lo, IN ULONG Hi,
+                                  IN USHORT Command)
+{
+    ULONG header[NVME_PCI_HEADER_SIZE / sizeof(ULONG)];
+    BOOLEAN is64 = (BOOLEAN)NvmeBarIs64(Lo);
+    BOOLEAN written;
+    USHORT off = (USHORT)(Command & ~PCI_ENABLE_MEMORY_SPACE);
+
+    if (!NvmeSetCommand9x(DevExt, off)) return FALSE;
+    written = NvmeWriteConfig9x(DevExt, PCI_BASE_ADDRESS_0, &Lo, sizeof(Lo));
+    if (is64 && !NvmeWriteConfig9x(DevExt, PCI_BASE_ADDRESS_1, &Hi, sizeof(Hi))) written = FALSE;
+    // Verify the BAR pair before allowing memory decode.
+    if (!NvmeReadConfig9x(DevExt, header, sizeof(header)) || header[PCI_BASE_ADDRESS_0 / 4] != Lo ||
+        (is64 && header[PCI_BASE_ADDRESS_1 / 4] != Hi)) return FALSE;
+    return (BOOLEAN)(written && NvmeSetCommand9x(DevExt, Command));
+}
+
+static int NvmeReadPmState9x(IN PHW_DEVICE_EXTENSION DevExt, IN const ULONG *Header)
+{
+    ULONG config[256 / sizeof(ULONG)], i;
+
+    if (!NvmeReadConfig9x(DevExt, config, sizeof(config))) {
+        ULONG savedBar0 = DevExt->HpPciBar0;
+        BOOLEAN savedViaPorts = DevExt->HpPciViaPorts, rawAvailable;
+
+        // Validate the raw PCI mapping before bypassing a short ScsiPort read.
+        DevExt->HpPciBar0 = Header[PCI_BASE_ADDRESS_0 / 4];
+        rawAvailable = NvmeProbeRecoveryPci(DevExt);
+        DevExt->HpPciBar0 = savedBar0;
+        if (!rawAvailable) return -1;
+
+        DevExt->HpPciViaPorts = TRUE;
+        for (i = NVME_PCI_HEADER_SIZE; i < sizeof(config); i += sizeof(ULONG)) {
+            config[i / sizeof(ULONG)] = ReadPciConfigDword(DevExt, i);
+        }
+        DevExt->HpPciViaPorts = savedViaPorts;
+    }
+    for (i = 0; i < NVME_PCI_HEADER_SIZE / sizeof(ULONG); ++i) config[i] = Header[i];
+    return NvmePciPmState9x(config, sizeof(config) / sizeof(config[0]));
+}
+
+static BOOLEAN NvmeRestoreBar0_9x(IN PHW_DEVICE_EXTENSION DevExt, IN OUT PACCESS_RANGE Range,
+                                  IN USHORT OriginalCommand)
+{
+    CHAR name[24];
+    ULONG config[NVME_PCI_HEADER_SIZE / sizeof(ULONG)];
+    ULONG phys = Range->RangeStart.LowPart, length = Range->RangeLength;
+    ULONG known, lo, hi, base, newLo;
+    USHORT command;
+    PVOID regs = NvmeMapPhysToLinear(phys, 0x1000, 0);
+    enum NvmeBar0RestoreWhy why = NvmeRestoreNone;
+    BOOLEAN usable = TRUE;
+    int pm = -1;
+
+    VmmRegFunctionName(name, "BAR0", DevExt->BusNumber, DevExt->SlotNumber);
+    known = VmmRegGetUlong(NVMEWIN_VMM_REGKEY, name);
+    if (regs == (PVOID)0xFFFFFFFF) regs = NULL;
+    if (NvmeVmmRegistersValid(regs)) {
+        if (known != phys) VmmRegSetUlong(NVMEWIN_VMM_REGKEY, name, phys);
+        goto done;
+    }
+
+    if (NvmeReadConfig9x(DevExt, config, sizeof(config))) pm = NvmeReadPmState9x(DevExt, config);
+    why = NvmeBar0RestoreCheck9x(OriginalCommand, pm, known, phys, length);
+    if (why != NvmeRestoreOk) goto done;
+
+    lo = config[PCI_BASE_ADDRESS_0 / 4];
+    hi = config[PCI_BASE_ADDRESS_1 / 4];
+    command = (USHORT)(OriginalCommand | PCI_ENABLE_MEMORY_SPACE | PCI_ENABLE_BUS_MASTER |
+                       PCI_INTERRUPT_DISABLE);
+    if (NvmeBar0Address(lo, hi, &base) != NvmeBar0Ok || base != phys ||
+        !NvmePciCommandMatches(command, NvmePciHeaderCommand(config))) {
+        why = NvmeRestoreBadAddress;
+        goto done;
+    }
+    if (!NvmeCmRangeFree9x(known, known + (length - 1), phys)) {
+        why = NvmeRestoreBusy;
+        goto done;
+    }
+
+    newLo = known | (lo & 0xFUL);
+    if (NvmeProgramBar0_9x(DevExt, newLo, 0, command) &&
+        NvmeReadConfig9x(DevExt, config, NVME_PCI_HEADER_SIZE) &&
+        config[PCI_BASE_ADDRESS_0 / 4] == newLo &&
+        (!NvmeBarIs64(lo) || config[PCI_BASE_ADDRESS_1 / 4] == 0)) {
+        regs = NvmeMapPhysToLinear(known, 0x1000, 0);
+        if (regs == (PVOID)0xFFFFFFFF) regs = NULL;
+        if (NvmeVmmRegistersValid(regs)) {
+            Range->RangeStart = ScsiPortConvertUlongToPhysicalAddress(known);
+            goto done;
+        }
+    }
+
+    why = NvmeRestoreBadAddress;
+    usable = NvmeProgramBar0_9x(DevExt, lo, hi, command);
+done:
+    DevExt->Bar0RestoreWhy = why;
+#ifdef NVMEWIN_DBG
+    ScsiDebugPrint(0, "RDC NVMe 9x: BAR0 restore reason %u%s\n", why,
+                   usable ? "" : ", rollback failed");
+#endif
+    return usable;
+}
+#endif
 
 ULONG HwFoundAdapter(
     IN PHW_DEVICE_EXTENSION DevExt,
@@ -598,9 +952,14 @@ ULONG HwFoundAdapter(
     IN BOOLEAN HasSlot)
 {
     PACCESS_RANGE accessRange;
+#ifdef NVMEWIN_W9X
+    BOOLEAN directPci = (BOOLEAN)(DevExt->VmdChildCfg == NULL && !DevExt->RemapNoConfig);
+    USHORT originalCommand = 0xFFFF;
+#else
     SCSI_PHYSICAL_ADDRESS bar0;
     ULONG bar0tmp;
     ULONG barSize;
+#endif
     ULONG tempSize;
     ULONG mapBus;
 
@@ -616,18 +975,49 @@ ULONG HwFoundAdapter(
                    DevExt->VendorId, DevExt->DeviceId, DevExt->BusNumber, DevExt->SlotNumber);
 #endif
 
+#ifdef NVMEWIN_W9X
+    accessRange = NvmePortRange9x(ConfigInfo);
+    if (accessRange == NULL) return SP_RETURN_ERROR;
+    if (directPci) {
+        if (!NvmeLocateBar0_9x(DevExt, accessRange, &originalCommand)) {
+            return SP_RETURN_ERROR;
+        }
+    } else if (accessRange->RangeStart.HighPart != 0 ||
+               accessRange->RangeStart.LowPart == 0 ||
+               !NvmeBar0LengthValid(accessRange->RangeStart.LowPart, accessRange->RangeLength)) {
+#ifdef NVMEWIN_DBG
+        ScsiDebugPrint(0, "RDC NVMe 9x: invalid VMD/remap aperture\n");
+#endif
+        return SP_RETURN_ERROR;
+    }
+    DevExt->ControllerRegistersLength = accessRange->RangeLength;
+#endif
+
     // Read subsystem IDs using helper function
     DevExt->SubsystemVendorId = ReadPciConfigWord(DevExt, PCI_SUBSYSTEM_VENDOR_ID_OFFSET);
     DevExt->SubsystemId = ReadPciConfigWord(DevExt, PCI_SUBSYSTEM_ID_OFFSET);
 
     // Enable PCI device decoding and bus mastering.
-    // Do NOT leave PCI_INTERRUPT_DISABLE set here: on Win2000/XP ScsiPort setups frequently rely on legacy INTx.
-    // (MSI/MSI-X is not guaranteed/available with ScsiPort.)
+#ifdef NVMEWIN_W9X
+    if (!directPci && !DevExt->RemapNoConfig) {
+        USHORT cmdReg;
+
+        if (!NvmeReadCommand9x(DevExt, &originalCommand)) return SP_RETURN_ERROR;
+        cmdReg = (USHORT)(originalCommand | PCI_ENABLE_BUS_MASTER | PCI_ENABLE_MEMORY_SPACE |
+                          PCI_INTERRUPT_DISABLE);
+        if (!NvmeSetCommand9x(DevExt, cmdReg)) goto decline9x;
+#else
     {
         USHORT cmdReg = ReadPciConfigWord(DevExt, PCI_COMMAND_OFFSET);
+
         cmdReg |= (PCI_ENABLE_BUS_MASTER | PCI_ENABLE_MEMORY_SPACE);
-        cmdReg = (USHORT)(cmdReg & ~PCI_INTERRUPT_DISABLE); // ensure INTx not disabled
+        cmdReg = (USHORT)(cmdReg & ~PCI_INTERRUPT_DISABLE);
+#if (_WIN32_WINNT >= 0x500) && !defined(NVMEWIN_W9X)
+        DevExt->Msi.NoLine = NvmeIrqCaptIsa(DevExt->BusNumber, DevExt->SlotNumber);
+        if (DevExt->Msi.NoLine) cmdReg |= PCI_INTERRUPT_DISABLE;
+#endif
         WritePciConfigWord(DevExt, PCI_COMMAND_OFFSET, cmdReg);
+#endif
 #ifdef NVMEWIN_DBG
         ScsiDebugPrint(0, "RDC NVMe driver for Windows: HwFoundAdapter - PCI Command Register = %04X (IntDis=%d)\n",
                        cmdReg, !!(cmdReg & PCI_INTERRUPT_DISABLE));
@@ -638,6 +1028,30 @@ ULONG HwFoundAdapter(
     // Force legacy INTx on XP/2000 to avoid MSI/MSI-X related timeouts
     NvmeForceLegacyIntx(DevExt);
 
+#ifdef NVMEWIN_W9X
+    {
+        UCHAR line = pciBuffer[PCI_INTERRUPT_LINE_OFFSET];
+        UCHAR pin = pciBuffer[PCI_INTERRUPT_PIN_OFFSET];
+
+        // SCSIPORT.PDR need not pass the devnode IRQ in ConfigInfo. Use
+        // the routed PCI line of the function matched to its memory range.
+        DevExt->PollWhy = (UCHAR)NvmeStartPollWhy9x(ArgPresent(ArgumentString, "IRQ=0"),
+                                                    g_DumpMode || ArgPresent(ArgumentString, "DUMP="),
+                                                    directPci, pin, line);
+#ifdef NVMEWIN_DBG
+        ScsiDebugPrint(0, "RDC NVMe 9x: port IRQ level/vector %u/%u, PCI pin/line %u/%u\n",
+                       ConfigInfo->BusInterruptLevel, ConfigInfo->BusInterruptVector, pin, line);
+#endif
+        if (DevExt->PollWhy == POLL_WHY_NONE) {
+            ConfigInfo->BusInterruptLevel = line;
+            ConfigInfo->BusInterruptVector = line;
+        } else {
+            ConfigInfo->BusInterruptLevel = 0;
+            ConfigInfo->BusInterruptVector = 0;
+        }
+        ConfigInfo->InterruptMode = LevelSensitive;
+    }
+#else
     // Read interrupt configuration from PCI config space
     // This is probably redundant on Win2K and can be ifdefed out
     {
@@ -709,6 +1123,7 @@ ULONG HwFoundAdapter(
                                                  &irql, &affinity);
             DevExt->MsiLineVector = vector;
             DevExt->MsiLineIrql = irql;
+            DevExt->MsiLineAffinity = affinity;
             if (vector == 0 || affinity == 0) {
 #ifdef NVMEWIN_DBG
                 ScsiDebugPrint(0, "RDC NVMe driver for Windows: no vector for IRQ %u (vector %u, affinity %X), Fast Polling\n",
@@ -719,12 +1134,15 @@ ULONG HwFoundAdapter(
             }
         }
 #endif
-#else
-        // Win2000/XP: leave interrupt routing to ScsiPort/HAL; do not override ConfigInfo here.
 #endif
+#if (_WIN32_WINNT >= 0x500) && !defined(NVMEWIN_W9X)
+        ConfigInfo->InterruptMode = DevExt->Msi.NoLine ? Latched : LevelSensitive;
+#else
         ConfigInfo->InterruptMode = LevelSensitive;
+#endif
     }
 
+#endif
     // Fast Polling (completions polled in HwStartIo) without an interrupt,
     // in the dump stack and with "IRQ=0"
     DevExt->DumpMode = (BOOLEAN)(g_DumpMode || ArgPresent(ArgumentString, "DUMP="));
@@ -750,6 +1168,7 @@ ULONG HwFoundAdapter(
     // I/O queue pairs: QUEUES=n (1-4); four on the NT family, one on 9x
     // (one request at a time there) and in the dump stack
 #ifdef NVMEWIN_W9X
+    DevExt->SplitEnabled = (BOOLEAN)(!DevExt->DumpMode && !ArgPresent(ArgumentString, "SPLIT=0"));
     DevExt->IoQueuesWanted = ArgDecimal(ArgumentString, "QUEUES=", 1);
 #else
     DevExt->IoQueuesWanted = ArgDecimal(ArgumentString, "QUEUES=", NVMEWIN_MAX_IO_QUEUES);
@@ -758,9 +1177,13 @@ ULONG HwFoundAdapter(
     if (DevExt->IoQueuesWanted > NVMEWIN_MAX_IO_QUEUES) DevExt->IoQueuesWanted = NVMEWIN_MAX_IO_QUEUES;
     if (DevExt->DumpMode) DevExt->IoQueuesWanted = 1;
     ParseNamespacesOff(DevExt, ArgumentString);
+#ifdef NVMEWIN_W9X
+    DevExt->PollMode = (BOOLEAN)(DevExt->PollWhy != POLL_WHY_NONE);
+#else
     DevExt->PollMode = (BOOLEAN)(DevExt->DumpMode || ArgPresent(ArgumentString, "IRQ=0") ||
                                  DevExt->VmdChildCfg != NULL || DevExt->RemapNoConfig ||
                                  (ConfigInfo->BusInterruptLevel == 0 && ConfigInfo->BusInterruptVector == 0));
+#endif
 
     // Set the number of access ranges we're using (1 for BAR0)
     // NT4 may require this to be explicitly set for resource translation
@@ -792,16 +1215,21 @@ ULONG HwFoundAdapter(
 #ifdef NVMEWIN_DBG_EXTRA
     {
         ULONG a;
+#ifndef NVMEWIN_W9X
         accessRange = &((*(ConfigInfo->AccessRanges))[0]);
+#endif
         for (a = 0; a < ConfigInfo->NumberOfAccessRanges; a++) {
             ScsiDebugPrint(0, "RDC NVMe driver for Windows: HwFoundAdapter - range:%u start:%08X, length:%08X, inMemory:%d\n",
                            a, (ULONG)(accessRange->RangeStart.QuadPart),
                            accessRange->RangeLength,
                            accessRange->RangeInMemory);
+#ifndef NVMEWIN_W9X
             accessRange++;
+#endif
         }
     }
 #endif
+#ifndef NVMEWIN_W9X
     // Determine BAR0 / controller register range.
     // On Win2000/XP PnP paths, ScsiPort usually provides a translated AccessRange already.
     // Only fall back to PCI BAR probing ("BAR sizing dance") if the AccessRange is not populated.
@@ -847,6 +1275,7 @@ ULONG HwFoundAdapter(
 
         DevExt->ControllerRegistersLength = accessRange->RangeLength;
     }
+#endif
 
 #ifdef NVMEWIN_DBG
     ScsiDebugPrint(0, "RDC NVMe driver for Windows: HwFoundAdapter - BAR0 base=0x%08X size=0x%08X\n",
@@ -858,31 +1287,16 @@ ULONG HwFoundAdapter(
     // Issue #5 (AHCIWIN, same on NVMe): CONFIGMG moves BAR0 when it stops
     // and starts the devnode again (Add New Hardware rebalance, Device
     // Manager remove + refresh) and, without ACPI, takes the reserved area
-    // at the top of RAM for free address space. The controller is then
-    // over RAM and its registers read back as table bytes: put BAR0 back
-    // where they last answered (kept in HKLM\Software\RDC\NVMEWIN, as
-    // IOS loads the .MPD again for the new start). Before the PCI state
-    // is saved for recovery, which would put the bad address back.
-    if (DevExt->VmdChildCfg == NULL && !DevExt->RemapNoConfig) {
-        CHAR name[24];
-        ULONG phys = accessRange->RangeStart.LowPart, known;
-        PVOID regs = NvmeMapPhysToLinear(phys, 0x1000, 0);
-        VmmRegFunctionName(name, "BAR0", DevExt->BusNumber, DevExt->SlotNumber);
-        known = VmmRegGetUlong(NVMEWIN_VMM_REGKEY, name);
-        if (regs == (PVOID)0xFFFFFFFF) regs = NULL;
-        if (!NvmeVmmRegistersValid(regs) && known != 0 && known != phys) {
-            ULONG cmd = ReadPciConfigDword(DevExt, 0x04) & 0xFFFF;
-            ULONG bar0 = ReadPciConfigDword(DevExt, PCI_BASE_ADDRESS_0);
-            WritePciConfigDword(DevExt, 0x04, cmd & ~(ULONG)PCI_ENABLE_MEMORY_SPACE);
-            WritePciConfigDword(DevExt, PCI_BASE_ADDRESS_0, known | (bar0 & 0xF));
-            if ((bar0 & 0x6) == 0x4) WritePciConfigDword(DevExt, PCI_BASE_ADDRESS_1, 0);
-            WritePciConfigDword(DevExt, 0x04, cmd | PCI_ENABLE_MEMORY_SPACE | PCI_ENABLE_BUS_MASTER);
-            accessRange->RangeStart = ScsiPortConvertUlongToPhysicalAddress(known);
-            phys = known;
-            regs = NvmeMapPhysToLinear(phys, 0x1000, 0);
-            if (regs == (PVOID)0xFFFFFFFF) regs = NULL;
-        }
-        if (NvmeVmmRegistersValid(regs) && known != phys) VmmRegSetUlong(NVMEWIN_VMM_REGKEY, name, phys);
+    // at the top of RAM for free address space. If the registers fail to
+    // answer, try the last working BAR0 from HKLM\Software\RDC\NVMEWIN.
+    // Check original memory decode, PCI power state and CONFIGMG allocations
+    // before moving BAR0 and saving PCI state for recovery.
+    DevExt->Bar0RestoreWhy = NvmeRestoreNone;
+    if (directPci && !NvmeRestoreBar0_9x(DevExt, accessRange, originalCommand)) {
+        // Keep memory decode off with an unverified BAR0.
+        (void)NvmeSetCommand9x(DevExt, (USHORT)((originalCommand & ~PCI_ENABLE_MEMORY_SPACE) |
+                                              PCI_INTERRUPT_DISABLE));
+        return SP_RETURN_ERROR;
     }
 #endif
 
@@ -891,12 +1305,9 @@ ULONG HwFoundAdapter(
         if ((DevExt->HpPciBar0 & 0x6) == 0x4) {
             DevExt->HpPciBar1 = ReadPciConfigDword(DevExt, PCI_BASE_ADDRESS_1);
         }
-#ifdef NVMEWIN_W9X
-        if (DevExt->VmdChildCfg == NULL) {
-            DevExt->HpPciViaPorts = NvmeProbeRecoveryPci(DevExt);
-        }
-#endif
+#ifndef NVMEWIN_W9X
         NvmeSavePciIdentity(DevExt);
+#endif
     }
 
     // Without a PCI slot (NT 3.1) the BAR is mapped on the bus ScsiPort called us for
@@ -923,12 +1334,15 @@ ULONG HwFoundAdapter(
     // Map the controller registers
 #ifdef NVMEWIN_W9X
     (VOID)mapBus;
-    DevExt->ControllerRegisters = NvmeMapPhysToLinear(accessRange->RangeStart.LowPart,
-                                                      accessRange->RangeLength, 0);
     DevExt->BarPhys = accessRange->RangeStart.LowPart;
+    DevExt->ControllerRegisters = NvmeMapPhysToLinear(DevExt->BarPhys, DevExt->ControllerRegistersLength, 0);
     if (DevExt->ControllerRegisters == (PVOID)0xFFFFFFFF) {
         DevExt->ControllerRegisters = NULL;
     }
+#ifdef NVMEWIN_DBG
+    ScsiDebugPrint(0, "RDC NVMe 9x: BAR0 %08X+%08X mapped at %p\n",
+                   DevExt->BarPhys, DevExt->ControllerRegistersLength, DevExt->ControllerRegisters);
+#endif
 #else
     DevExt->ControllerRegisters = ScsiPortGetDeviceBase(
         (PVOID)DevExt,
@@ -943,8 +1357,32 @@ ULONG HwFoundAdapter(
 #ifdef NVMEWIN_DBG
         ScsiDebugPrint(0, "RDC NVMe driver for Windows: HwFoundAdapter - failed to map controller registers\n");
 #endif
+#ifdef NVMEWIN_W9X
+        goto decline9x;
+#else
         return SP_RETURN_ERROR;
+#endif
     }
+#ifdef NVMEWIN_W9X
+    {
+        ULONGLONG cap = NvmeReadReg64(DevExt, NVME_REG_CAP);
+        ULONG csts = NvmeReadReg32(DevExt, NVME_REG_CSTS);
+        ULONG cc = NvmeReadReg32(DevExt, NVME_REG_CC);
+
+        if ((ULONG)cap == 0xFFFFFFFF || (ULONG)(cap >> 32) == 0xFFFFFFFF ||
+            csts == 0xFFFFFFFF || cc == 0xFFFFFFFF) {
+#ifdef NVMEWIN_DBG
+            ScsiDebugPrint(0, "RDC NVMe 9x: MMIO unreachable CAP=%08X%08X CSTS=%08X CC=%08X\n",
+                           (ULONG)(cap >> 32), (ULONG)cap, csts, cc);
+#endif
+            goto decline9x;
+        }
+#ifdef NVMEWIN_DBG
+        ScsiDebugPrint(0, "RDC NVMe 9x: MMIO reachable CAP=%08X%08X CSTS=%08X CC=%08X\n",
+                       (ULONG)(cap >> 32), (ULONG)cap, csts, cc);
+#endif
+    }
+#endif
 #if !defined(NVMEWIN_W9X)
     NvmeMsiProbe(DevExt, ArgumentString, ReadPciConfigByte(DevExt, PCI_INTERRUPT_LINE_OFFSET));
 #endif
@@ -1004,12 +1442,22 @@ ULONG HwFoundAdapter(
 #ifdef NVMEWIN_W9X
     // the bounce buffer for buffers that are not dword aligned, and its PRP list
     if (!DevExt->DumpMode) DevExt->UncachedExtensionSize += NVME_PAGE_SIZE * (NVMEWIN_XBOUNCE_PAGES + 1);
+    if (DevExt->SplitEnabled) DevExt->UncachedExtensionSize += NVME_PORT_TRANSFER_BYTES_9X;
 #endif
 
     DevExt->UncachedExtensionBase = ScsiPortGetUncachedExtension(
         (PVOID)DevExt,
         ConfigInfo,
         DevExt->UncachedExtensionSize);
+
+#ifdef NVMEWIN_W9X
+    if (DevExt->UncachedExtensionBase == NULL && DevExt->SplitEnabled) {
+        // Under memory pressure, use the smaller shared buffer one slice at a time.
+        DevExt->UncachedExtensionSize -= NVME_PORT_TRANSFER_BYTES_9X;
+        DevExt->UncachedExtensionBase = ScsiPortGetUncachedExtension(
+            (PVOID)DevExt, ConfigInfo, DevExt->UncachedExtensionSize);
+    }
+#endif
 
     if (DevExt->UncachedExtensionBase == NULL) {
         DevExt->SgListPages = DevExt->DumpMode ? 2 : 16;
@@ -1025,7 +1473,12 @@ ULONG HwFoundAdapter(
     #ifdef NVMEWIN_DBG
             ScsiDebugPrint(0, "RDC NVMe driver for Windows: HwFoundAdapter - failed to allocate uncached memory\n");
     #endif
+#ifdef NVMEWIN_W9X
+            goto decline9x;
+#else
+            NvmeMsiDisarm(DevExt);
             return SP_RETURN_ERROR;
+#endif
         }
     }
 
@@ -1050,34 +1503,58 @@ ULONG HwFoundAdapter(
                    (ULONG)(DevExt->UncachedExtensionPhys.QuadPart & 0xFFFFFFFF));
 #endif
 
-#ifdef NVMEWIN_DBG
+#if defined(NVMEWIN_DBG) && !defined(NVMEWIN_W9X)
     ScsiDebugPrint(0, "RDC NVMe driver for Windows: HwFoundAdapter - success, returning SP_RETURN_FOUND\n");
 #endif
 
 #ifdef NVMEWIN_W9X
+    // Only discovery's matched port function reaches the BIOS handoff and reset.
     NvmeCaptureBiosQueue(DevExt);
+    NvmeWriteReg32(DevExt, NVME_REG_INTMS, 0xFFFFFFFF);
+    if (!DevExt->RemapNoConfig) {
+        if (directPci) DevExt->HpPciViaPorts = NvmeProbeRecoveryPci(DevExt);
+        NvmeSavePciIdentity(DevExt);
+    }
+    if (!DevExt->PollMode && !NvmeEnableStartIntx9x(DevExt, TRUE)) {
+        DevExt->PollWhy = POLL_WHY_INTX_OFF;
+        DevExt->PollMode = TRUE;
+        ConfigInfo->BusInterruptLevel = 0;
+        ConfigInfo->BusInterruptVector = 0;
+    }
+#ifdef NVMEWIN_DBG
+    ScsiDebugPrint(0, "RDC NVMe 9x: startup polling reason %u\n", DevExt->PollWhy);
+#endif
 #endif
     if (!NvmeSanitizeController(DevExt)) {
 #ifdef NVMEWIN_DBG
-        ScsiDebugPrint(0, "RDC NVMe driver for Windows: HwInHwFoundAdapteritialize - NvmeSanitizeController failed\n");
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: HwFoundAdapter - NvmeSanitizeController failed\n");
 #endif
+#ifdef NVMEWIN_W9X
+        goto decline9x;
+#else
+        NvmeMsiDisarm(DevExt);
         return SP_RETURN_ERROR;
+#endif
     }
 
 #if !defined(NVMEWIN_W9X)
     // MSI-X on before the queues are created, entry 0 masked until
     // HwInitialize: the controller binds the queues' vector to MSI-X then
     // (some only look at the mode when a completion queue is created)
-    if (DevExt->Msi.Wanted == MSIX_MODE_MSIX) {
-        DevExt->Msi.HoldMasked = TRUE;
-        MsixArm(&DevExt->Msi);
-    }
+    NvmeMsiArmHeld(DevExt);
 #endif
     if (!NvmeInitializeController(DevExt)) {
+#if !defined(NVMEWIN_W9X)
+        NvmeMsiDisarm(DevExt);
+#endif
 #ifdef NVMEWIN_DBG
         ScsiDebugPrint(0, "RDC NVMe driver for Windows: HwFoundAdapter - NvmeInitializeController failed\n");
 #endif
+#ifdef NVMEWIN_W9X
+        goto decline9x;
+#else
         return SP_RETURN_ERROR;
+#endif
     }
     NvmeSetupHmb(DevExt);
 
@@ -1087,18 +1564,152 @@ ULONG HwFoundAdapter(
 #endif
 
     // We need to update some of the config info now from the data we got from the controller.
+#ifdef NVMEWIN_W9X
+    DevExt->PortTransferBytes = NvmePortTransferLimit9x(DevExt);
+    ConfigInfo->MaximumTransferLength = DevExt->PortTransferBytes;
+#else
     ConfigInfo->MaximumTransferLength = DevExt->MaxTransferSizeBytes;
+#endif
     DevExt->TransferReported = TRUE;
-    DevExt->ReportedTransfer = DevExt->MaxTransferSizeBytes;
+    DevExt->ReportedTransfer = ConfigInfo->MaximumTransferLength;
     if (((ConfigInfo->MaximumTransferLength >> NVME_PAGE_SHIFT) - 1) < ConfigInfo->NumberOfPhysicalBreaks)
         ConfigInfo->NumberOfPhysicalBreaks = (ConfigInfo->MaximumTransferLength >> NVME_PAGE_SHIFT) - 1;
 
     return SP_RETURN_FOUND;
+
+#ifdef NVMEWIN_W9X
+decline9x:
+    if (originalCommand != 0xFFFF) NvmeRestoreCommand9x(DevExt, originalCommand);
+    return SP_RETURN_ERROR;
+#endif
 }
 
 //
 // HwFindAdapter - Locate and configure the adapter
 //
+#ifdef NVMEWIN_W9X
+static BOOLEAN NvmeReadPortFunction9x(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Bus, IN ULONG Slot,
+                                        IN PACCESS_RANGE Range, OUT PULONG Header)
+{
+    ULONG id, bytes;
+
+    if (NvmeIsClaimed(Bus, Slot)) return FALSE;
+    bytes = GetPciConfig(DevExt, Bus, Slot, &id, sizeof(id));
+    if (bytes != sizeof(id) || !NvmePciFunctionPresent(bytes, id)) return FALSE;
+
+    bytes = GetPciConfig(DevExt, Bus, Slot, Header, NVME_PCI_HEADER_SIZE);
+    if (bytes != NVME_PCI_HEADER_SIZE || Header[0] != id ||
+        (((PUCHAR)Header)[PCI_HEADER_TYPE_OFFSET] & 0x7F) != 0) return FALSE;
+
+    return (BOOLEAN)NvmeBarMatch(Header + PCI_BASE_ADDRESS_0 / 4, NVME_PCI_BAR_COUNT,
+                                  Range->RangeStart.LowPart, Range->RangeStart.HighPart);
+}
+
+static BOOLEAN NvmeIsNvmeHeader9x(IN const ULONG *Header)
+{
+    const UCHAR *classCode = (const UCHAR *)Header + PCI_CLASS_CODE_OFFSET;
+
+    return IsNvmeDevice(classCode[2], classCode[1], classCode[0]);
+}
+
+#ifdef NVMEWIN_DBG
+static VOID NvmeTraceBars9x(IN ULONG Bus, IN ULONG Slot, IN const ULONG *Header)
+{
+    const ULONG *bars = Header + PCI_BASE_ADDRESS_0 / 4;
+
+    ScsiDebugPrint(0, "RDC NVMe 9x: bus %u slot %u BARs %08X %08X %08X %08X %08X %08X\n",
+                   Bus, Slot, bars[0], bars[1], bars[2], bars[3], bars[4], bars[5]);
+}
+#endif
+
+static ULONG NvmeFindAdapter9x(IN PHW_DEVICE_EXTENSION DevExt, IN PCHAR ArgumentString,
+                               IN OUT PPORT_CONFIGURATION_INFORMATION ConfigInfo, OUT PBOOLEAN Again)
+{
+    ULONG pciBuffer[NVME_PCI_HEADER_SIZE / sizeof(ULONG)];
+    ULONG busNumber = ConfigInfo->SystemIoBusNumber, slotNumber = ConfigInfo->SlotNumber;
+    PACCESS_RANGE portRange = NvmePortRange9x(ConfigInfo);
+    ULONG result;
+    BOOLEAN vmd = FALSE;
+
+    *Again = FALSE;
+    if (portRange == NULL || (portRange->RangeStart.LowPart == 0 && portRange->RangeStart.HighPart == 0)) {
+#ifdef NVMEWIN_DBG
+        ScsiDebugPrint(0, "RDC NVMe 9x: no port access range to identify the function\n");
+#endif
+        return SP_RETURN_NOT_FOUND;
+    }
+#ifdef NVMEWIN_DBG
+    ScsiDebugPrint(0, "RDC NVMe 9x: supplied bus %u slot %u, range 0 %08X%08X+%08X\n",
+                   busNumber, slotNumber, (ULONG)portRange->RangeStart.HighPart,
+                   portRange->RangeStart.LowPart, portRange->RangeLength);
+#endif
+    if (busNumber <= NVME_PCI_LAST_BUS && slotNumber < NVME_PCI_SLOT_COUNT &&
+        NvmeReadPortFunction9x(DevExt, busNumber, slotNumber, portRange, pciBuffer)) {
+        if (NvmeIsNvmeHeader9x(pciBuffer)) goto found9x;
+        if (NvmeIsVmd((PUCHAR)pciBuffer) && !ArgPresent(ArgumentString, "VMD=0")) {
+            vmd = TRUE;
+            goto found9x;
+        }
+    }
+
+    // Tunnelled drives can be on any PCI bus. Probe without writing config.
+    busNumber = 0;
+    slotNumber = 0;
+    do {
+        if (busNumber == ConfigInfo->SystemIoBusNumber && slotNumber == ConfigInfo->SlotNumber) continue;
+        if (NvmeReadPortFunction9x(DevExt, busNumber, slotNumber, portRange, pciBuffer) &&
+            NvmeIsNvmeHeader9x(pciBuffer)) goto found9x;
+    } while (NvmePciNextSlot(&busNumber, &slotNumber));
+#ifdef NVMEWIN_DBG
+    ScsiDebugPrint(0, "RDC NVMe 9x: no unclaimed NVMe matched range 0\n");
+#endif
+    return SP_RETURN_NOT_FOUND;
+
+found9x:
+#ifdef NVMEWIN_DBG
+    NvmeTraceBars9x(busNumber, slotNumber, pciBuffer);
+#endif
+    if (!NvmeClaim(busNumber, slotNumber, DevExt)) {
+#ifdef NVMEWIN_DBG
+        ScsiDebugPrint(0, "RDC NVMe 9x: claim refused for bus %u slot %u\n", busNumber, slotNumber);
+#endif
+        return SP_RETURN_NOT_FOUND;
+    }
+#ifdef NVMEWIN_DBG
+    ScsiDebugPrint(0, "RDC NVMe 9x: claimed bus %u slot %u (%s)\n", busNumber, slotNumber,
+                   vmd ? "VMD BAR match" : "NVMe BAR match");
+#endif
+    DevExt->VmdChildCfg = NULL;
+    DevExt->RemapNoConfig = FALSE;
+    DevExt->VendorId = *(USHORT*)&((PUCHAR)pciBuffer)[PCI_VENDOR_ID_OFFSET];
+    DevExt->DeviceId = *(USHORT*)&((PUCHAR)pciBuffer)[PCI_DEVICE_ID_OFFSET];
+    DevExt->RevisionId = ((PUCHAR)pciBuffer)[PCI_REVISION_ID_OFFSET];
+    DevExt->BusNumber = busNumber;
+    DevExt->SlotNumber = slotNumber;
+    ConfigInfo->AdapterInterfaceType = PCIBus;
+    ConfigInfo->SystemIoBusNumber = busNumber;
+    ConfigInfo->SlotNumber = slotNumber;
+#ifdef NVMEWIN_DBG
+    ScsiDebugPrint(0, "RDC NVMe driver for Windows: HwFindAdapter (9x) - bus %d slot %d: VID=%04X DID=%04X\n",
+                   busNumber, slotNumber, DevExt->VendorId, DevExt->DeviceId);
+#endif
+    if (vmd && (ConfigInfo->AccessRanges == NULL ||
+                !NvmeVmdAttach(DevExt, ConfigInfo, busNumber, slotNumber, (PUCHAR)pciBuffer, 0))) {
+        result = SP_RETURN_NOT_FOUND;
+    } else {
+        result = HwFoundAdapter(DevExt, ConfigInfo, (PUCHAR)pciBuffer, ArgumentString, TRUE);
+    }
+    if (result != SP_RETURN_FOUND) {
+        NvmeUnclaim(busNumber, slotNumber, DevExt);
+#ifdef NVMEWIN_DBG
+        ScsiDebugPrint(0, "RDC NVMe 9x: unclaimed bus %u slot %u after attach returned %u\n",
+                       busNumber, slotNumber, result);
+#endif
+    }
+    return result;
+}
+#endif
+
 ULONG HwFindAdapter(
     IN PVOID DeviceExtension,
     IN PVOID HwContext,
@@ -1108,6 +1719,10 @@ ULONG HwFindAdapter(
     OUT PBOOLEAN Again)
 {
     PHW_DEVICE_EXTENSION DevExt = (PHW_DEVICE_EXTENSION)DeviceExtension;
+#ifdef NVMEWIN_W9X
+    DevExt->InterruptCount = 0;
+    return NvmeFindAdapter9x(DevExt, ArgumentString, ConfigInfo, Again);
+#else
     ULONG pciBuffer[64];
     ULONG slotNumber;
     ULONG busNumber;
@@ -1127,63 +1742,6 @@ ULONG HwFindAdapter(
 #endif
 
     DevExt->InterruptCount = 0;
-
-#ifdef NVMEWIN_W9X
-    // SCSIPORT.PDR calls once per device node: the function it names when
-    // that is an NVMe controller nobody took yet, else the next free one
-    *Again = FALSE;
-    busNumber = ConfigInfo->SystemIoBusNumber;
-    slotNumber = ConfigInfo->SlotNumber;
-    bytesRead = GetPciConfig(DevExt, busNumber, slotNumber, pciBuffer, 256);
-    // an Intel VMD: its first NVMe controller (nvmevmd.c)
-    if (bytesRead != 0 && !NvmeIsClaimed(busNumber, slotNumber) && NvmeIsVmd((PUCHAR)pciBuffer) &&
-        !ArgPresent(ArgumentString, "VMD=0")) {
-        DevExt->BusNumber = busNumber;
-        DevExt->SlotNumber = slotNumber;
-        ConfigInfo->AdapterInterfaceType = PCIBus;
-        if (!NvmeVmdAttach(DevExt, ConfigInfo, busNumber, slotNumber, (PUCHAR)pciBuffer, 0)) {
-            return SP_RETURN_NOT_FOUND;
-        }
-        NvmeClaim(busNumber, slotNumber);
-        return HwFoundAdapter(DevExt, ConfigInfo, (PUCHAR)pciBuffer, ArgumentString, TRUE);
-    }
-    if (bytesRead == 0 || NvmeIsClaimed(busNumber, slotNumber) ||
-        !IsNvmeDevice(((PUCHAR)pciBuffer)[PCI_CLASS_CODE_OFFSET + 2], ((PUCHAR)pciBuffer)[PCI_CLASS_CODE_OFFSET + 1],
-                      ((PUCHAR)pciBuffer)[PCI_CLASS_CODE_OFFSET])) {
-        BOOLEAN found = FALSE;
-        for (busNumber = 0; busNumber < 16 && !found; busNumber++) {
-            for (slotNumber = 0; slotNumber < PCI_MAX_DEVICES * PCI_MAX_FUNCTION; slotNumber++) {
-                if (GetPciConfig(DevExt, busNumber, slotNumber, pciBuffer, 256) == 0) continue;
-                if (*(USHORT*)&((PUCHAR)pciBuffer)[PCI_VENDOR_ID_OFFSET] == 0xFFFF) continue;
-                if (NvmeIsClaimed(busNumber, slotNumber)) continue;
-                if (IsNvmeDevice(((PUCHAR)pciBuffer)[PCI_CLASS_CODE_OFFSET + 2],
-                                 ((PUCHAR)pciBuffer)[PCI_CLASS_CODE_OFFSET + 1],
-                                 ((PUCHAR)pciBuffer)[PCI_CLASS_CODE_OFFSET])) {
-                    found = TRUE;
-                    break;
-                }
-            }
-            if (found) break;
-        }
-        if (!found) {
-            return SP_RETURN_NOT_FOUND;
-        }
-    }
-    DevExt->VendorId = *(USHORT*)&((PUCHAR)pciBuffer)[PCI_VENDOR_ID_OFFSET];
-    DevExt->DeviceId = *(USHORT*)&((PUCHAR)pciBuffer)[PCI_DEVICE_ID_OFFSET];
-    DevExt->RevisionId = ((PUCHAR)pciBuffer)[PCI_REVISION_ID_OFFSET];
-    DevExt->BusNumber = busNumber;
-    DevExt->SlotNumber = slotNumber;
-    NvmeClaim(busNumber, slotNumber);
-    ConfigInfo->AdapterInterfaceType = PCIBus;
-    ConfigInfo->SystemIoBusNumber = busNumber;
-    ConfigInfo->SlotNumber = slotNumber;
-#ifdef NVMEWIN_DBG
-    ScsiDebugPrint(0, "RDC NVMe driver for Windows: HwFindAdapter (9x) - bus %d slot %d: VID=%04X DID=%04X\n",
-                   busNumber, slotNumber, DevExt->VendorId, DevExt->DeviceId);
-#endif
-    return HwFoundAdapter(DevExt, ConfigInfo, (PUCHAR)pciBuffer, ArgumentString, TRUE);
-#endif
 
     if (HwContext) {
         busNumber = ((PULONG)HwContext)[0];
@@ -1416,6 +1974,7 @@ scannext:
         }
     }
     goto scanloop;
+#endif
 }
 
 //
@@ -1425,6 +1984,7 @@ scannext:
 VOID NvmeIntMask(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Mask)
 {
 #if !defined(NVMEWIN_W9X)
+    if (Mask & 1) DevExt->MsiIntMasked = TRUE;
     if (DevExt->Msi.Mode == MSIX_MODE_MSIX) return;
 #endif
     NvmeWriteReg32(DevExt, NVME_REG_INTMS, Mask);
@@ -1433,6 +1993,7 @@ VOID NvmeIntMask(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Mask)
 VOID NvmeIntUnmask(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Mask)
 {
 #if !defined(NVMEWIN_W9X)
+    if (Mask & 1) DevExt->MsiIntMasked = FALSE;
     if (DevExt->Msi.Mode == MSIX_MODE_MSIX) return;
 #endif
     NvmeWriteReg32(DevExt, NVME_REG_INTMC, Mask);
@@ -1447,9 +2008,132 @@ VOID NvmeIntUnmask(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Mask)
 // "MSI=2" also on a line another function shares.
 //
 PVOID __stdcall MmMapIoSpace(PHYSICAL_ADDRESS PhysicalAddress, SIZE_T NumberOfBytes, ULONG CacheType);
-#if (_WIN32_WINNT >= 0x500)
-ULONG __stdcall HalGetBusDataByOffset(BUS_DATA_TYPE, ULONG, ULONG, PVOID, ULONG, ULONG);
-#endif
+VOID __stdcall MmUnmapIoSpace(PVOID BaseAddress, SIZE_T NumberOfBytes);
+
+static PUCHAR g_NvmeLapic;
+
+typedef struct _NVME_MSI_TABLE_MAP {
+    PHYSICAL_ADDRESS Physical;
+    ULONG Bytes;
+    PVOID Virtual;
+    ULONG Bus;
+    ULONG Slot;
+} NVME_MSI_TABLE_MAP;
+
+#define NVME_MSI_TABLE_MAPS 16
+static NVME_MSI_TABLE_MAP g_NvmeMsiTables[NVME_MSI_TABLE_MAPS];
+
+// HwFindAdapter runs during serialized starts. ScsiStopAdapter does not
+// distinguish a stop for restart from removal, so retire a changed mapping
+// at the next start of the same bus/slot. A removed adapter leaves at most
+// one mapping per bus/slot for the driver's lifetime.
+static PVOID NvmeMsiMapTable(IN PHW_DEVICE_EXTENSION DevExt, PHYSICAL_ADDRESS Physical, ULONG Bytes)
+{
+    NVME_MSI_TABLE_MAP *map, *owner = NULL, *freeMap = NULL;
+    PVOID shared = NULL;
+    ULONG i;
+
+    for (i = 0; i < NVME_MSI_TABLE_MAPS; i++) {
+        map = &g_NvmeMsiTables[i];
+        if (map->Virtual == NULL) {
+            if (freeMap == NULL) freeMap = map;
+            continue;
+        }
+        if (map->Bus == DevExt->BusNumber && map->Slot == DevExt->SlotNumber) owner = map;
+        if (map->Physical.QuadPart == Physical.QuadPart && map->Bytes == Bytes) shared = map->Virtual;
+    }
+    if (owner != NULL) {
+        if (owner->Virtual == shared) return shared;
+        for (i = 0; i < NVME_MSI_TABLE_MAPS; i++) {
+            map = &g_NvmeMsiTables[i];
+            if (map != owner && map->Virtual == owner->Virtual) break;
+        }
+        if (i == NVME_MSI_TABLE_MAPS) MmUnmapIoSpace(owner->Virtual, owner->Bytes);
+        owner->Virtual = NULL;
+    } else {
+        owner = freeMap;
+        if (owner == NULL) return NULL;
+    }
+    if (shared == NULL) shared = MmMapIoSpace(Physical, Bytes, 0);
+    if (shared == NULL) return NULL;
+    owner->Physical = Physical;
+    owner->Bytes = Bytes;
+    owner->Virtual = shared;
+    owner->Bus = DevExt->BusNumber;
+    owner->Slot = DevExt->SlotNumber;
+    return shared;
+}
+
+static VOID NvmeMsiApplyIntMask(PVOID Context, BOOLEAN Masked)
+{
+    PHW_DEVICE_EXTENSION DevExt = (PHW_DEVICE_EXTENSION)Context;
+
+    if (Masked) NvmeIntMask(DevExt, 0xFFFFFFFF);
+    else NvmeIntUnmask(DevExt, 1);
+}
+
+static VOID NvmeMsiModeChanged(IN PHW_DEVICE_EXTENSION DevExt, ULONG OldMode)
+{
+    MsixModeChanged(&DevExt->Msi, OldMode, DevExt->MsiIntMasked, NvmeMsiApplyIntMask);
+}
+
+static VOID NvmeIntxGate(IN PHW_DEVICE_EXTENSION DevExt)
+{
+    PMSIX_STATE m = &DevExt->Msi;
+    USHORT cmd, next;
+
+    if (m->Mode != MSIX_MODE_NONE && !m->IntdCapable) return;
+    cmd = ReadPciConfigWord(DevExt, PCI_COMMAND_OFFSET);
+    if (cmd == 0xFFFF) return;
+    if (m->Mode != MSIX_MODE_NONE || m->NoLine) next = (USHORT)(cmd | PCI_INTERRUPT_DISABLE);
+    else next = (USHORT)(cmd & ~PCI_INTERRUPT_DISABLE);
+    if (cmd != next) WritePciConfigWord(DevExt, PCI_COMMAND_OFFSET, next);
+}
+
+BOOLEAN NvmeMsiResync(IN PHW_DEVICE_EXTENSION DevExt)
+{
+    PMSIX_STATE m = &DevExt->Msi;
+    BOOLEAN lost;
+
+    lost = MsixResync(m, DevExt->MsiIntMasked, NvmeMsiApplyIntMask);
+    if (m->NoLine && m->Mode == MSIX_MODE_NONE) NvmeIntxGate(DevExt);
+    return lost;
+}
+
+VOID NvmeMsiArmHeld(IN PHW_DEVICE_EXTENSION DevExt)
+{
+    ULONG oldMode = DevExt->Msi.Mode;
+
+    if (oldMode == MSIX_MODE_NONE && DevExt->Msi.Wanted == MSIX_MODE_MSIX) {
+        DevExt->Msi.HoldMasked = TRUE;
+        MsixArm(&DevExt->Msi);
+        NvmeMsiModeChanged(DevExt, oldMode);
+    }
+}
+
+VOID NvmeMsiEnable(IN PHW_DEVICE_EXTENSION DevExt)
+{
+    PMSIX_STATE m = &DevExt->Msi;
+    ULONG oldMode = m->Mode;
+
+    if (m->Mode == MSIX_MODE_MSIX && m->HoldMasked) {
+        MsixUnmask(m);
+    } else if (m->Mode == MSIX_MODE_NONE && m->Wanted != MSIX_MODE_NONE) {
+        m->HoldMasked = FALSE;
+        MsixArm(m);
+    }
+    NvmeMsiModeChanged(DevExt, oldMode);
+    NvmeIntxGate(DevExt);
+    if (m->NoLine && m->Wanted == MSIX_MODE_NONE && !DevExt->PollMode) NvmeEnterPollMode(DevExt);
+}
+
+static VOID NvmeMsiDisarm(IN PHW_DEVICE_EXTENSION DevExt)
+{
+    ULONG oldMode = DevExt->Msi.Mode;
+
+    MsixDisarm(&DevExt->Msi);
+    NvmeMsiModeChanged(DevExt, oldMode);
+}
 
 static BOOLEAN NvmeMsiCfgRead(PVOID Context, ULONG Offset, PVOID Buffer, ULONG Length)
 {
@@ -1472,6 +2156,7 @@ static BOOLEAN NvmeMsiCfgWrite(PVOID Context, ULONG Offset, PVOID Buffer, ULONG 
     return TRUE;
 }
 
+#if (_WIN32_WINNT < 0x500)
 static BOOLEAN NvmeMsiCfgOther(PVOID Context, ULONG Bus, ULONG Device, ULONG Function, PUCHAR Header40)
 {
     PHW_DEVICE_EXTENSION DevExt = (PHW_DEVICE_EXTENSION)Context;
@@ -1479,16 +2164,9 @@ static BOOLEAN NvmeMsiCfgOther(PVOID Context, ULONG Bus, ULONG Device, ULONG Fun
     slot.u.AsULONG = 0;
     slot.u.bits.DeviceNumber = Device;
     slot.u.bits.FunctionNumber = Function;
-#if (_WIN32_WINNT >= 0x500)
-    // ScsiPort of 2000 and later reads only its own adapter's function
-    (VOID)DevExt;
-    return (BOOLEAN)(HalGetBusDataByOffset(PCIConfiguration, Bus, slot.u.AsULONG, Header40, 0, 0x40) == 0x40);
-#else
     return (BOOLEAN)(GetPciConfig(DevExt, Bus, slot.u.AsULONG, Header40, 0x40) >= 0x40);
-#endif
 }
 
-#if (_WIN32_WINNT < 0x500)
 // NT 3.x/4.0: a line number read through the HAL, as its system vector
 static ULONG NvmeMsiLineMap(PVOID MapContext, ULONG Bus, UCHAR Line)
 {
@@ -1505,36 +2183,80 @@ static VOID NvmeMsiProbe(IN PHW_DEVICE_EXTENSION DevExt, IN PCHAR Args, IN UCHAR
 {
     PMSIX_STATE m = &DevExt->Msi;
     ULONG allow = MSIX_MODE_MSIX, vector = 0, irql = 0;
+    ULONG_PTR affinity = 0;
+#if (_WIN32_WINNT >= 0x500)
+    IRQCAPT_INFO info;
+    BOOLEAN captured, noLine, msiOff, irqOff, scanShared;
+
+    memset(&info, 0, sizeof(info));
+    captured = NvmeIrqCaptTake(DevExt->BusNumber, DevExt->SlotNumber, &info);
+    noLine = (BOOLEAN)(m->NoLine || (captured && info.Route == IRQCAPT_ROUTE_ISA));
+    msiOff = ArgPresent(Args, "MSI=0");
+    irqOff = ArgPresent(Args, "IRQ=0");
+#else
     PCI_SLOT_NUMBER slot;
+#endif
 
     memset(m, 0, sizeof(MSIX_STATE));
+    DevExt->MsiEntries = 0;
+    DevExt->MsiLastEntries = 0;
+    DevExt->MsiElapsed = 0;
+#if (_WIN32_WINNT >= 0x500)
+    (VOID)Line;
+    if (captured && (info.Bus != DevExt->BusNumber ||
+                     (info.Device | (info.Function << 5)) != DevExt->SlotNumber)) {
+        captured = FALSE;
+#ifdef NVMEWIN_DBG
+        ScsiDebugPrint(0, "NVMe MSI: START PCI address mismatch; using %s\n",
+                       noLine ? "Fast Polling" : "the original line");
+#endif
+    }
+    m->NoLine = noLine;
+    if (m->NoLine) NvmeIntxGate(DevExt);
+    if (m->NoLine && (!captured || info.Route != IRQCAPT_ROUTE_ISA || !info.Affinity || msiOff || irqOff)) {
+#ifdef NVMEWIN_DBG
+        if (msiOff || irqOff)
+            ScsiDebugPrint(0, "NVMe MSI: adapter MSI=0 or IRQ=0 after ISA START; using Fast Polling\n");
+#endif
+        DevExt->PollMode = TRUE;
+        NvmeIntMask(DevExt, 0xFFFFFFFF);
+        return;
+    }
+#endif
     if (DevExt->PollMode || DevExt->DumpMode || DevExt->VmdChildCfg != NULL || DevExt->RemapNoConfig ||
         ArgPresent(Args, "MSI=0")) {
+        if (m->NoLine) {
+            DevExt->PollMode = TRUE;
+            NvmeIntMask(DevExt, 0xFFFFFFFF);
+        }
         return;
     }
     if (ArgPresent(Args, "MSI=1")) allow = MSIX_MODE_MSI;
+    m->SharedOk = (BOOLEAN)ArgPresent(Args, "MSI=2");
 #if (_WIN32_WINNT >= 0x500)
-    if (!NvmeIrqCaptTake(&vector, &irql)) return;
+    if (!captured || !info.Affinity || info.IsaOnly) return;
+    if (g_NvmeNt6 && !info.AllowNt6 && !ArgPresent(Args, "MSINT6=1")) return;
+    vector = info.Vector;
+    irql = info.Irql;
+    affinity = info.Affinity;
+    // A shareable line can gain a peer the scan cannot see yet.
+    scanShared = (BOOLEAN)(!m->NoLine && !m->SharedOk && info.Exclusive && NvmeOwnLineShared(&info));
+    if (!MsixOwnLineAllowed(m->NoLine, m->SharedOk, info.Exclusive, scanShared)) return;
 #else
     vector = DevExt->MsiLineVector;
     irql = DevExt->MsiLineIrql;
+    affinity = DevExt->MsiLineAffinity;
+    slot.u.AsULONG = DevExt->SlotNumber;
+    if (!m->SharedOk &&
+        MsixLineSharedMap(NvmeMsiCfgOther, DevExt, DevExt->BusNumber, slot.u.bits.DeviceNumber,
+                          slot.u.bits.FunctionNumber, Line, Line, NvmeMsiLineMap, NULL)) return;
 #endif
+    m->Affinity = affinity;
+    m->CurrentCpu = NvmeCurrentCpu;
     m->Context = DevExt;
     m->Read = NvmeMsiCfgRead;
     m->Write = NvmeMsiCfgWrite;
-    slot.u.AsULONG = DevExt->SlotNumber;
-    if (!ArgPresent(Args, "MSI=2") &&
-        MsixLineSharedMap(NvmeMsiCfgOther, DevExt, DevExt->BusNumber, slot.u.bits.DeviceNumber,
-                          slot.u.bits.FunctionNumber, Line,
-#if (_WIN32_WINNT < 0x500)
-                          NvmeMsiLineMap,
-#else
-                          NULL,
-#endif
-                          NULL, m)) {
-        return;
-    }
-    if (MsixWalk(m) && m->MsixCap != 0) {
+    if (allow == MSIX_MODE_MSIX && MsixWalk(m) && m->MsixCap != 0) {
         ULONG bytes = m->TableEntries * 16;
         if (m->TableBir == 0 && m->TableOffset + bytes <= DevExt->ControllerRegistersLength) {
             m->Table = (volatile ULONG *)((PUCHAR)DevExt->ControllerRegisters + m->TableOffset);
@@ -1544,10 +2266,11 @@ static VOID NvmeMsiProbe(IN PHW_DEVICE_EXTENSION DevExt, IN PCHAR Args, IN UCHAR
             PHYSICAL_ADDRESS pa;
             if (!(lo & 1)) {
                 if ((lo & 6) == 4 && m->TableBir < 5) hi = ReadPciConfigDword(DevExt, 0x14 + 4 * m->TableBir);
-                pa.LowPart = (lo & ~0xFUL) + m->TableOffset;
+                pa.LowPart = lo & ~0xFUL;
                 pa.HighPart = (LONG)hi;
-                if (pa.LowPart != m->TableOffset || hi != 0) {
-                    m->Table = (volatile ULONG *)MmMapIoSpace(pa, bytes, 0);
+                if (pa.QuadPart != 0) {
+                    pa.QuadPart += m->TableOffset;
+                    m->Table = (volatile ULONG *)NvmeMsiMapTable(DevExt, pa, bytes);
                 }
             }
         }
@@ -1559,11 +2282,20 @@ static VOID NvmeMsiProbe(IN PHW_DEVICE_EXTENSION DevExt, IN PCHAR Args, IN UCHAR
               FALSE,
 #endif
               allow);
+#if (_WIN32_WINNT >= 0x500)
+    if (m->NoLine && m->Wanted == MSIX_MODE_NONE) {
+        DevExt->PollMode = TRUE;
+        NvmeIntMask(DevExt, 0xFFFFFFFF);
+    }
+#endif
     if (m->Wanted != MSIX_MODE_NONE) {
-        PHYSICAL_ADDRESS pa;
-        pa.LowPart = MsixApicBaseLow() & 0xFFFFF000UL;
-        pa.HighPart = (LONG)(MsixApicBaseHigh() & 0xFF);
-        m->Lapic = (PUCHAR)MmMapIoSpace(pa, 0x1000, 0);
+        if (g_NvmeLapic == NULL) {
+            PHYSICAL_ADDRESS pa;
+            pa.LowPart = MsixApicBaseLow() & 0xFFFFF000UL;
+            pa.HighPart = (LONG)(MsixApicBaseHigh() & 0xFF);
+            g_NvmeLapic = (PUCHAR)MmMapIoSpace(pa, 0x1000, 0);
+        }
+        m->Lapic = g_NvmeLapic;
     }
 }
 #endif
@@ -1579,29 +2311,22 @@ BOOLEAN HwInitialize(IN PVOID DeviceExtension)
     ScsiDebugPrint(0, "RDC NVMe driver for Windows: HwInitialize called\n");
 #endif
 
-    // Ensure legacy INTx is not disabled at PCI command level.
-    // Some ScsiPort environments (especially textmode) may not use MSI/MSI-X reliably.
-    {
-        USHORT cmdReg = ReadPciConfigWord(DevExt, PCI_COMMAND_OFFSET);
-        if (cmdReg & PCI_INTERRUPT_DISABLE) {
-            cmdReg = (USHORT)(cmdReg & ~PCI_INTERRUPT_DISABLE);
-            WritePciConfigWord(DevExt, PCI_COMMAND_OFFSET, cmdReg);
-#ifdef NVMEWIN_DBG
-            ScsiDebugPrint(0, "RDC NVMe driver for Windows: HwInitialize - cleared PCI_INTERRUPT_DISABLE (Cmd=%04X)\n", cmdReg);
-#endif
-        }
+#ifdef NVMEWIN_W9X
+    if (!DevExt->PollMode && !NvmeEnableStartIntx9x(DevExt, FALSE)) {
+        DevExt->PollWhy = POLL_WHY_INTX_OFF;
+        NvmeEnterPollMode(DevExt);
     }
-
+#else
+    if (DevExt->PollMode) NvmeIntxGate(DevExt);
+#endif
     // Step 3: Enable interrupts
     // This is done after initialization is complete but before HwInitialize returns,
     // so ScsiPort knows we're interrupt-capable. Fast Polling keeps them masked.
     if (!DevExt->PollMode) {
+#ifdef NVMEWIN_W9X
+        NvmeWriteReg32(DevExt, NVME_REG_INTMC, 0x00000001);
+#else
         NvmeEnableInterrupts(DevExt);
-#if !defined(NVMEWIN_W9X)
-        // MSI-X / MSI armed on this CPU; INTMC above was the last mask
-        // register access before MSI-X
-        if (DevExt->Msi.Mode == MSIX_MODE_MSIX) MsixUnmask(&DevExt->Msi);
-        else if (DevExt->Msi.Wanted != MSIX_MODE_NONE) MsixArm(&DevExt->Msi);
 #endif
     }
 
@@ -1688,6 +2413,9 @@ static BOOLEAN NvmeCanQueueSrb(IN PSCSI_REQUEST_BLOCK Srb)
 // returned SRB again.
 VOID NvmeNextRequest(IN PHW_DEVICE_EXTENSION DevExt)
 {
+#ifdef NVMEWIN_W9X
+    if (DevExt->SplitActiveSrb != NULL) return;
+#endif
     if (DevExt->HpHead == NULL && !DevExt->HpGraceUsec && !DevExt->HpDrainActive &&
         (!(DevExt->HpSerialize || DevExt->HpDraining) || DevExt->HpIssued == NULL)) {
         ScsiPortNotification(NextRequest, DevExt, NULL);
@@ -1778,6 +2506,10 @@ VOID NvmeCompleteSrb(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb)
     if (DevExt->HpPolling == Srb) DevExt->HpPolling = NULL;
     if (Srb->SrbExtension != NULL) {
         PNVME_SRB_EXTENSION ext = (PNVME_SRB_EXTENSION)Srb->SrbExtension;
+#ifdef NVMEWIN_W9X
+        // Keep the original length for replay and zero it on terminal failure.
+        if (ext->HpRetired && Srb->SrbStatus != SRB_STATUS_SUCCESS) Srb->DataTransferLength = 0;
+#endif
         if (ext->HpIssuedLink != NULL) {
             if (Srb->SrbStatus == SRB_STATUS_SUCCESS && ext->HpOpcode == NVME_CMD_WRITE) {
                 NvmeMarkSuperseded(DevExt, Srb);
@@ -1867,6 +2599,13 @@ VOID NvmeFailIssuedRequests(IN PHW_DEVICE_EXTENSION DevExt, IN UCHAR Status)
         PNVME_SRB_EXTENSION ext = (PNVME_SRB_EXTENSION)srb->SrbExtension;
         ext->HpMutates = FALSE;
         srb->SrbStatus = ext->HpAbort != NULL && Status != SRB_STATUS_BUS_RESET ? SRB_STATUS_ABORTED : Status;
+#ifdef NVMEWIN_W9X
+        NvmeRetireSplit9x(DevExt, srb);
+        srb->DataTransferLength = 0;
+        if (ext->SplitFirstError != NVME_SC_SUCCESS) {
+            NvmeSetSenseFromStatus(DevExt, srb, ext->SplitFirstError);
+        }
+#endif
         NvmeCompleteSrb(DevExt, srb);
     }
 }
@@ -2002,13 +2741,61 @@ BOOLEAN HwStartIo(IN PVOID DeviceExtension, IN PSCSI_REQUEST_BLOCK Srb)
         ext->HpIssuedLink = NULL;
         ext->HpReplayWrite = FALSE;
         ext->HpStartedMs = DevExt->HpTimerMs;
+#ifdef NVMEWIN_W9X
+        ext->SplitCounted = FALSE;
+        ext->HpRetired = FALSE;
+        ext->SplitFirstError = NVME_SC_SUCCESS;
+#endif
     }
+#ifdef NVMEWIN_W9X
+    if (Srb->Function == SRB_FUNCTION_EXECUTE_SCSI && Srb->CdbLength != 0) {
+        switch (Srb->Cdb[0]) {
+            case SCSIOP_READ6:
+            case SCSIOP_READ:
+            case SCSIOP_READ12:
+            case SCSIOP_READ16:
+            case SCSIOP_WRITE6:
+            case SCSIOP_WRITE:
+            case SCSIOP_WRITE12:
+            case SCSIOP_WRITE16:
+                NvmeDiagAdmission9x(&DevExt->SrbSizes, Srb->DataTransferLength);
+                break;
+
+            case NVME_DIAG_READ_BUFFER:
+                if (Srb->CdbLength >= 3 &&
+                    (Srb->Cdb[1] & 0x1F) == NVME_DIAG_MODE &&
+                    Srb->Cdb[2] == NVME_DIAG_BUFFER_ID)
+                    return ScsiDiagnostic9x(DevExt, Srb);
+                break;
+
+            case NVME_DIAG_INQUIRY:
+                if (Srb->CdbLength >= 3 && (Srb->Cdb[1] & 1) &&
+                    Srb->Cdb[2] == NVME_DIAG_VPD)
+                    return ScsiDiagnostic9x(DevExt, Srb);
+                break;
+        }
+    }
+#endif
     if (Srb->Function == SRB_FUNCTION_RESET_BUS) {
         if (Srb->PathId != 0 || NvmeResetForPort(DevExt)) {
             return ScsiSuccess(DevExt, Srb);
         }
         return ScsiError(DevExt, Srb, SRB_STATUS_ERROR);
     }
+#ifdef NVMEWIN_W9X
+    if (DevExt->SplitActiveSrb != NULL && Srb->PathId == 0) {
+        PSCSI_REQUEST_BLOCK parent = DevExt->SplitActiveSrb;
+        if (!DevExt->HotPlug && Srb->Function == SRB_FUNCTION_ABORT_COMMAND &&
+            NvmeAbortMatches(Srb, parent)) {
+            return ScsiError(DevExt, Srb, SRB_STATUS_ABORT_FAILED);
+        }
+        if (Srb->Function == SRB_FUNCTION_RESET_DEVICE &&
+            Srb->TargetId == parent->TargetId && Srb->Lun == parent->Lun) {
+            if (NvmeResetForPort(DevExt)) return ScsiSuccess(DevExt, Srb);
+            return ScsiError(DevExt, Srb, SRB_STATUS_ERROR);
+        }
+    }
+#endif
     if (DevExt->HotPlug && Srb->PathId == 0 && Srb->TargetId < NVMEWIN_TARGETS) {
         if (Srb->Function == SRB_FUNCTION_RESET_DEVICE) {
             return ScsiSuccess(DevExt, Srb);
@@ -2042,6 +2829,12 @@ BOOLEAN HwStartIo(IN PVOID DeviceExtension, IN PSCSI_REQUEST_BLOCK Srb)
         NvmeHoldRequest(DevExt, Srb);
         return TRUE;
     }
+#ifdef NVMEWIN_W9X
+    // A port request offered while a split parent owns the queue must not
+    // overtake its last slice (in particular a flush in serial bounce mode).
+    if (DevExt->SplitActiveSrb != NULL && NvmeCanQueueSrb(Srb))
+        return ScsiBusy(DevExt, Srb);
+#endif
     return NvmeDispatchSrb(DeviceExtension, Srb, TRUE);
 }
 
@@ -2380,6 +3173,9 @@ VOID NvmeBeginRecovery(IN PHW_DEVICE_EXTENSION DevExt)
     }
     if (DevExt->HpRecovering || DevExt->Replaced || DevExt->HpPortStopped) return;
     DevExt->Stopped = TRUE;
+#if !defined(NVMEWIN_W9X)
+    NvmeMsiResync(DevExt);
+#endif
     DevExt->HpDmaStopped = FALSE;
     DevExt->HpRecovering = TRUE;
     DevExt->HpCacheWaiting = FALSE;
@@ -2417,6 +3213,15 @@ static VOID NvmeReplayIssued(IN PHW_DEVICE_EXTENSION DevExt)
     while ((srb = DevExt->HpIssued) != NULL) {
         PNVME_SRB_EXTENSION ext = (PNVME_SRB_EXTENSION)srb->SrbExtension;
         BOOLEAN write = (BOOLEAN)(ext->HpOpcode == NVME_CMD_WRITE);
+#ifdef NVMEWIN_W9X
+        NvmeRetireSplit9x(DevExt, srb);
+        ext->HpRetired = TRUE;
+        if (ext->SplitFirstError != NVME_SC_SUCCESS) {
+            NvmeSetSenseFromStatus(DevExt, srb, ext->SplitFirstError);
+            NvmeCompleteSrb(DevExt, srb);
+            continue;
+        }
+#endif
         if ((write || ext->HpOpcode == NVME_CMD_READ || ext->HpOpcode == NVME_CMD_FLUSH) &&
             ext->HpAbort == NULL && !ext->HpSuperseded &&
             NvmeSrbTimeLeft(srb, now) > NVMEWIN_WATCHDOG_USEC / 1000 &&
@@ -2454,12 +3259,24 @@ BOOLEAN NvmeRestorePciDecode(IN PHW_DEVICE_EXTENSION DevExt)
         command = (USHORT)((command & ~(PCI_ENABLE_MEMORY_SPACE | PCI_ENABLE_BUS_MASTER)) |
                            PCI_INTERRUPT_DISABLE);
         WritePciConfigWord(DevExt, PCI_COMMAND_OFFSET, command);
+#ifdef NVMEWIN_W9X
+        if (!NvmePciCommandMatches(command, ReadPciConfigWord(DevExt, PCI_COMMAND_OFFSET))) return FALSE;
+#else
         if (ReadPciConfigWord(DevExt, PCI_COMMAND_OFFSET) != command) return FALSE;
+#endif
         WritePciConfigDword(DevExt, PCI_BASE_ADDRESS_0, DevExt->HpPciBar0);
         if (wide) WritePciConfigDword(DevExt, PCI_BASE_ADDRESS_1, DevExt->HpPciBar1);
         if (ReadPciConfigDword(DevExt, PCI_BASE_ADDRESS_0) != DevExt->HpPciBar0 ||
             (wide && ReadPciConfigDword(DevExt, PCI_BASE_ADDRESS_1) != DevExt->HpPciBar1)) return FALSE;
     }
+#ifdef NVMEWIN_W9X
+    if (DevExt->PollMode && !(command & PCI_INTERRUPT_DISABLE)) {
+        command |= PCI_INTERRUPT_DISABLE;
+        WritePciConfigWord(DevExt, PCI_COMMAND_OFFSET, command);
+        // INTMS keeps polling quiet even if bit 10 cannot be set.
+        if (!NvmePciCommandMatches(command, ReadPciConfigWord(DevExt, PCI_COMMAND_OFFSET))) return FALSE;
+    }
+#endif
     if (!(command & PCI_ENABLE_MEMORY_SPACE)) {
         WritePciConfigWord(DevExt, PCI_COMMAND_OFFSET, (USHORT)(command | PCI_ENABLE_MEMORY_SPACE));
         command = ReadPciConfigWord(DevExt, PCI_COMMAND_OFFSET);
@@ -2504,6 +3321,12 @@ static VOID NvmeRetireUnreachable(IN PHW_DEVICE_EXTENSION DevExt, IN UCHAR Statu
     ScsiDebugPrint(absent || fenced ? 1 : 0,
                    "RDC NVMe driver for Windows: adapter offline, PCI absent=%u DMA fence=%u\n",
                    absent, fenced);
+#ifdef NVMEWIN_W9X
+    // Split I/O uses uncached driver buffers. Retire the SRB even if DMA
+    // cannot be fenced. Queue memory and its pages stay owned by the
+    // adapter until reinitialization confirms controller disable.
+    if (absent || fenced) DevExt->HpDmaStopped = TRUE;
+#endif
     // Port reset/expiry retires the old SRBs. If disable and PCI fencing
     // are both unavailable (e.g. RST remap), late DMA is unprovable.
     // A later setup must confirm controller disable before reusing rings.
@@ -2562,7 +3385,11 @@ static VOID NvmeRecoverDrop(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG TimerUsec)
         }
 #endif
         if (DevExt->HpHead == NULL && DevExt->HpIssued == NULL) NvmeNextRequest(DevExt);
-    } else if (DevExt->Replaced || (final && !DevExt->HpCacheWaiting)) {
+    } else if (DevExt->Replaced || (final && (!DevExt->HpCacheWaiting
+#ifdef NVMEWIN_W9X
+               || DevExt->SplitActiveSrb != NULL
+#endif
+               ))) {
         UCHAR status = DevExt->Replaced || DevExt->HpOffline ? SRB_STATUS_NO_DEVICE : DevExt->HpRetireStatus;
         if (DevExt->HpDmaStopped) {
             // Stop the partial admin setup too. If that failed, fence PCI.
@@ -2612,15 +3439,75 @@ static BOOLEAN NvmeResetForPort(IN PHW_DEVICE_EXTENSION DevExt)
     return (BOOLEAN)(ready || (!DevExt->DumpMode && !DevExt->Replaced));
 }
 
+#ifdef NVMEWIN_W9X
+static BOOLEAN NvmeAerLogNeedsTimer9x(IN PHW_DEVICE_EXTENSION DevExt)
+{
+    return (BOOLEAN)(DevExt->AerLogPending ||
+                     (DevExt->AerLogInFlight && DevExt->AerLogTicks < NVMEWIN_AER_LOG_TICKS));
+}
+
+static enum NvmeTimerPeriod NvmeTimerPeriod9x(IN PHW_DEVICE_EXTENSION DevExt)
+{
+    // A standing AER needs service only once its completion posts an event;
+    // with interrupts masked (Fast Polling) only the periodic check finds it.
+    return NvmeChooseTimer9x(DevExt->HpNamespaces || (DevExt->PollMode && DevExt->HotPlug),
+                            DevExt->CurrentQueueDepth,
+                            DevExt->HpIssued != NULL || DevExt->HpHead != NULL,
+                            DevExt->HpAdminPending || NvmeAerLogNeedsTimer9x(DevExt),
+                            DevExt->HpRecovering || DevExt->HpOffline || DevExt->HpDraining ||
+                            DevExt->HpDrainActive || DevExt->PollDrainTicks != 0);
+}
+
+static ULONG NvmeRecoveryLeadMs9x(IN PHW_DEVICE_EXTENSION DevExt)
+{
+    return (DevExt->HotPlug ? NVMEWIN_HOTPLUG_GRACE_USEC + 2 * NVMEWIN_WATCHDOG_USEC : 0) / 1000;
+}
+
+static ULONG NvmeSrbRecoveryLeadMs9x(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb)
+{
+    ULONG lead = NvmeRecoveryLeadMs9x(DevExt);
+    ULONG timeout = Srb->TimeOutValue ? Srb->TimeOutValue : 10;
+
+    // Round the minimum up to seconds to avoid overflowing a large SRB timeout.
+    return timeout >= (2 * lead + 999) / 1000 ? lead : 0;
+}
+
+static BOOLEAN NvmeIssuedTimedOut9x(IN PHW_DEVICE_EXTENSION DevExt)
+{
+    PSCSI_REQUEST_BLOCK srb;
+
+    for (srb = DevExt->HpIssued; srb != NULL; srb = ((PNVME_SRB_EXTENSION)srb->SrbExtension)->HpNext) {
+        PNVME_SRB_EXTENSION ext = (PNVME_SRB_EXTENSION)srb->SrbExtension;
+        // An already replayed request has had its recovery window.
+        if (NvmeCanQueueSrb(srb) &&
+            NvmeSrbTimeLeft(srb, DevExt->HpTimerMs) <=
+            (ext->HpRetired ? 0 : NvmeSrbRecoveryLeadMs9x(DevExt, srb))) return TRUE;
+    }
+    return FALSE;
+}
+#endif
+
+#ifdef NVMEWIN_W9X
+static VOID NvmeHotPlugCheck(IN PHW_DEVICE_EXTENSION DevExt, IN BOOLEAN Polled)
+#else
 static VOID NvmeHotPlugCheck(IN PHW_DEVICE_EXTENSION DevExt)
+#endif
 {
     // Events, and I/O left over when the driver went to Fast Polling:
     // without an interrupt their completion is found here
+#ifdef NVMEWIN_W9X
+    if (DevExt->PollMode && !Polled) {
+#else
     if (DevExt->PollMode) {
+#endif
         NvmeProcessAdminCompletion(DevExt);
         NvmeProcessIoCompletion(DevExt);
     }
+#ifdef NVMEWIN_W9X
+    if (NvmeAerLogNeedsTimer9x(DevExt)) {
+#else
     if (DevExt->AerLogPending || DevExt->AerLogInFlight) {
+#endif
         NvmeAerReadLog(DevExt);
     }
     if (DevExt->HpGraceUsec || DevExt->HpHead != NULL || DevExt->HpDraining) return;
@@ -2664,6 +3551,9 @@ static VOID NvmeTimer(IN PVOID DeviceExtension)
     BOOLEAN found, pending = FALSE, leftover = FALSE;
     ULONG elapsed = DevExt->TimerUsec;
     ULONG csts;
+#ifdef NVMEWIN_W9X
+    BOOLEAN polled = FALSE;
+#endif
 
     DevExt->TimerArmed = FALSE;
     DevExt->HpTimerMs += elapsed / 1000;
@@ -2681,6 +3571,13 @@ static VOID NvmeTimer(IN PVOID DeviceExtension)
         NvmeArmHotPlug(DevExt);
         return;
     }
+#ifdef NVMEWIN_W9X
+    // The last request may have completed since the watchdog was armed.
+    if (NvmeTimerPeriod9x(DevExt) == NvmeTimerIdle) {
+        DevExt->HpElapsed = 0;
+        return;
+    }
+#endif
     if (!DevExt->InitComplete || DevExt->Stopped) {
         NvmeRunHeldRequest(DevExt, FALSE);
         NvmeArmHotPlug(DevExt);
@@ -2693,6 +3590,9 @@ static VOID NvmeTimer(IN PVOID DeviceExtension)
             // returning any SRB from the old queues to the port.
             NvmeBeginRecovery(DevExt);
             if (csts != 0xFFFFFFFF) {
+#if !defined(NVMEWIN_W9X)
+                NvmeMsiResync(DevExt);
+#endif
                 NvmeIntMask(DevExt, 0xFFFFFFFF);
                 // Queue storage is host memory. Accept completions already
                 // posted there before we invalidate the old queues.
@@ -2703,22 +3603,64 @@ static VOID NvmeTimer(IN PVOID DeviceExtension)
         }
     }
     if (!DevExt->PollMode && !DevExt->Stopped) {
+#if !defined(NVMEWIN_W9X)
+        ULONG oldMode, lastEntries, entries;
+
+#if (_WIN32_WINNT >= 0x500)
+        // Retry an unconfirmed disarm.
+        if (DevExt->Msi.Mode != MSIX_MODE_NONE && DevExt->Msi.Wanted == MSIX_MODE_NONE) {
+            oldMode = DevExt->Msi.Mode;
+            MsixToIntx(&DevExt->Msi);
+            NvmeMsiModeChanged(DevExt, oldMode);
+            NvmeIntxGate(DevExt);
+            if (DevExt->Msi.NoLine && DevExt->Msi.Wanted == MSIX_MODE_NONE) NvmeEnterPollMode(DevExt);
+        }
+#endif
+        if (DevExt->Msi.Mode != MSIX_MODE_NONE) {
+            DevExt->MsiElapsed += elapsed;
+            if (DevExt->MsiElapsed >= NVMEWIN_HOTPLUG_USEC) {
+                DevExt->MsiElapsed = 0;
+                if (NvmeMsiResync(DevExt) &&
+                    (NvmeReadReg32(DevExt, NVME_REG_CSTS) & (NVME_CSTS_RDY | NVME_CSTS_CFS)) == NVME_CSTS_RDY) {
+                    NvmeMsiEnable(DevExt);
+                }
+            }
+        } else if (DevExt->Msi.Deferred && DevExt->Msi.Wanted != MSIX_MODE_NONE) {
+            NvmeMsiEnable(DevExt);
+            if (MsixDeferredExpired(&DevExt->Msi, elapsed)) {
+#ifdef NVMEWIN_DBG
+                ScsiDebugPrint(0, "NVMe MSI: no target CPU after 10 seconds; using %s\n",
+                               DevExt->Msi.NoLine ? "Fast Polling" : "INTx");
+#endif
+                DevExt->MissedInterrupts = 0;
+                if (DevExt->Msi.NoLine) NvmeEnterPollMode(DevExt);
+            }
+        }
+#endif
         found = NvmeProcessAdminCompletion(DevExt);
         if (NvmeProcessIoCompletion(DevExt)) {
             found = TRUE;
         }
 #if !defined(NVMEWIN_W9X)
-        // another function moved onto this line (ACPI, 2000 and later)
-        if (MsixPeersMoved(&DevExt->Msi)) {
-            MsixToIntx(&DevExt->Msi);
-            NvmeIntUnmask(DevExt, 0x00000001);
-        }
+        oldMode = DevExt->Msi.Mode;
+        lastEntries = DevExt->MsiLastEntries;
+        entries = DevExt->MsiEntries;
+        found = MsixWatchdogMissed(oldMode, found, entries, &DevExt->MsiLastEntries);
+        if (oldMode != MSIX_MODE_NONE && entries != lastEntries) DevExt->MissedInterrupts = 0;
+        // Keep draining completions while the affinity retry is pending.
+        if (DevExt->Msi.Deferred) found = FALSE;
 #endif
         if (found && ++DevExt->MissedInterrupts >= NVMEWIN_MISSED_IRQ_LIMIT) {
-#if !defined(NVMEWIN_W9X)
+#ifdef NVMEWIN_W9X
+            DevExt->PollWhy = POLL_WHY_MISSED;
+#else
             // MSI-X -> MSI -> INTx -> Fast Polling
             if (DevExt->Msi.Mode != MSIX_MODE_NONE) {
-                if (!MsixFallBack(&DevExt->Msi)) NvmeIntUnmask(DevExt, 0x00000001);
+                oldMode = DevExt->Msi.Mode;
+                MsixFallBack(&DevExt->Msi);
+                NvmeMsiModeChanged(DevExt, oldMode);
+                NvmeIntxGate(DevExt);
+                if (DevExt->Msi.NoLine && DevExt->Msi.Wanted == MSIX_MODE_NONE) NvmeEnterPollMode(DevExt);
                 DevExt->MissedInterrupts = 0;
                 pending = (BOOLEAN)(DevExt->CurrentQueueDepth != 0);
             } else
@@ -2737,16 +3679,32 @@ static VOID NvmeTimer(IN PVOID DeviceExtension)
         (DevExt->CurrentQueueDepth != 0 || DevExt->PollDrainTicks != 0)) {
         NvmeProcessAdminCompletion(DevExt);
         NvmeProcessIoCompletion(DevExt);
+#ifdef NVMEWIN_W9X
+        polled = TRUE;
+#endif
         if (DevExt->PollDrainTicks != 0) {
             DevExt->PollDrainTicks--;
         }
         leftover = (BOOLEAN)(DevExt->CurrentQueueDepth != 0 || DevExt->PollDrainTicks != 0);
     }
+#ifdef NVMEWIN_W9X
+    // CSTS can stay ready when a completion is lost. After the CQ sweep,
+    // start recovery with enough time to replay before IOS times out the SRB.
+    if (!DevExt->HpRecovering && NvmeIssuedTimedOut9x(DevExt)) {
+        NvmeBeginRecovery(DevExt);
+        return;
+    }
+#endif
     if (DevExt->HotPlug) {
         DevExt->HpElapsed += elapsed;
         if (DevExt->HpElapsed >= NVMEWIN_HOTPLUG_USEC) {
             DevExt->HpElapsed = 0;
+#ifdef NVMEWIN_W9X
+            // The polling watchdog already swept both queues in this tick.
+            NvmeHotPlugCheck(DevExt, (BOOLEAN)(polled && !DevExt->HpNamespaces));
+#else
             NvmeHotPlugCheck(DevExt);
+#endif
         }
     }
     if (pending && !DevExt->HpDraining && DevExt->HpHead == NULL) {
@@ -2780,6 +3738,9 @@ static VOID NvmeRequestTimer(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Usec)
 
 VOID NvmeArmWatchdog(IN PHW_DEVICE_EXTENSION DevExt)
 {
+#ifdef NVMEWIN_W9X
+    if (DevExt->TimerArmed) return;
+#endif
     if ((DevExt->PollMode && !DevExt->HotPlug) || !DevExt->InitComplete ||
         DevExt->HpDrainActive || DevExt->HpSettingUp) {
         return;
@@ -2789,6 +3750,9 @@ VOID NvmeArmWatchdog(IN PHW_DEVICE_EXTENSION DevExt)
 
 VOID NvmeArmHotPlug(IN PHW_DEVICE_EXTENSION DevExt)
 {
+#ifdef NVMEWIN_W9X
+    enum NvmeTimerPeriod period;
+#endif
     if (DevExt->HpPortStopped || DevExt->Replaced || DevExt->DumpMode) return;
     if (DevExt->HpRecovering) {
         NvmeRequestTimer(DevExt, DevExt->HpCacheWaiting || DevExt->HpSetupStage ?
@@ -2803,10 +3767,30 @@ VOID NvmeArmHotPlug(IN PHW_DEVICE_EXTENSION DevExt)
         NvmeRequestTimer(DevExt, 1000);
         return;
     }
+#ifdef NVMEWIN_W9X
+    if (DevExt->Stopped || !DevExt->InitComplete) return;
+    period = NvmeTimerPeriod9x(DevExt);
+    if (period == NvmeTimerIdle) {
+        DevExt->HpElapsed = 0;
+        return;
+    }
+    NvmeRequestTimer(DevExt, period == NvmeTimerWatchdog ? NVMEWIN_WATCHDOG_USEC : NVMEWIN_HOTPLUG_USEC);
+#else
+    if (!DevExt->PollMode && !DevExt->Stopped && DevExt->InitComplete) {
+        if (DevExt->Msi.Deferred && DevExt->Msi.Wanted != MSIX_MODE_NONE) {
+            NvmeRequestTimer(DevExt, NVMEWIN_WATCHDOG_USEC);
+            return;
+        }
+        if (DevExt->Msi.Mode != MSIX_MODE_NONE) {
+            NvmeRequestTimer(DevExt, NVMEWIN_HOTPLUG_USEC - DevExt->MsiElapsed);
+            return;
+        }
+    }
     if (!DevExt->HotPlug || DevExt->Stopped || !DevExt->InitComplete) {
         return;
     }
     NvmeRequestTimer(DevExt, NVMEWIN_HOTPLUG_USEC);
+#endif
 }
 
 //
@@ -2818,7 +3802,11 @@ VOID NvmeEnterPollMode(IN PHW_DEVICE_EXTENSION DevExt)
     ULONG wait = 0;
 
 #ifdef NVMEWIN_DBG
+#ifdef NVMEWIN_W9X
+    ScsiDebugPrint(0, "RDC NVMe 9x: switching to Fast Polling, reason %u\n", DevExt->PollWhy);
+#else
     ScsiDebugPrint(0, "RDC NVMe driver for Windows: interrupts not delivered, back to Fast Polling\n");
+#endif
 #endif
     DevExt->PollMode = TRUE;
     DevExt->PollDrainTicks = NVMEWIN_POLL_DRAIN_TICKS;
@@ -2854,6 +3842,13 @@ static VOID NvmePollSrb(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK S
         timeoutUsec = 60;
     }
     timeoutUsec *= 1000000;
+#ifdef NVMEWIN_W9X
+    if (!DevExt->DumpMode && NvmeCanQueueSrb(Srb)) {
+        ULONG leadUsec = NvmeSrbRecoveryLeadMs9x(DevExt, Srb) * 1000;
+        // Keep at least one watchdog interval for the command to complete.
+        timeoutUsec -= min(leadUsec, timeoutUsec - NVMEWIN_WATCHDOG_USEC);
+    }
+#endif
 
     // Unlink clears this token before RequestComplete transfers ownership.
     DevExt->HpPolling = Srb;
@@ -2877,6 +3872,14 @@ static VOID NvmePollSrb(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK S
         NvmeResetForPort(DevExt);
         NvmeNextRequest(DevExt);
     }
+#ifdef NVMEWIN_W9X
+    else if (DevExt->HpPolling != NULL && elapsed >= timeoutUsec && NvmeCanQueueSrb(Srb)) {
+        PNVME_SRB_EXTENSION ext = (PNVME_SRB_EXTENSION)Srb->SrbExtension;
+        // The synchronous poll consumed part of this SRB's replay budget.
+        ext->HpStartedMs -= elapsed / 1000;
+        NvmeBeginRecovery(DevExt);
+    }
+#endif
     DevExt->HpPolling = NULL;
 }
 
@@ -2888,9 +3891,34 @@ BOOLEAN HwInterrupt(IN PVOID DeviceExtension)
     PHW_DEVICE_EXTENSION DevExt = (PHW_DEVICE_EXTENSION)DeviceExtension;
     BOOLEAN interruptHandled = FALSE;
 
+#ifdef NVMEWIN_W9X
     if (!DevExt->ResourcesAllocated || DevExt->Stopped) {
         return FALSE;
     }
+#else
+    if (!DevExt->ResourcesAllocated) return FALSE;
+    if (DevExt->Msi.Mode == MSIX_MODE_NONE) {
+        if (DevExt->Msi.Deferred) {
+            // INTx arrived on a CPU in the connected interrupt's affinity.
+            DevExt->Msi.TargetApicId = MsixCurrentApicId(&DevExt->Msi);
+            DevExt->Msi.TargetKnown = TRUE;
+        }
+    } else if (!DevExt->Msi.SharedOk) {
+        // On shared lines only the completion path below credits delivery.
+        DevExt->MsiEntries++;
+    }
+    if (DevExt->Stopped) {
+        if (DevExt->Msi.Mode == MSIX_MODE_NONE && !DevExt->DumpMode && DevExt->VmdChildCfg == NULL &&
+            NvmeReadReg32(DevExt, NVME_REG_CSTS) != 0xFFFFFFFF) {
+            // Drop a level INTx from this controller without claiming the shared line.
+            NvmeIntMask(DevExt, 0xFFFFFFFF);
+        }
+        return FALSE;
+    }
+#endif
+#ifdef NVMEWIN_W9X
+    if (DevExt->PollMode) return FALSE;
+#endif
     // Behind a VMD (Fast Polling): the interrupt is a dormant or borrowed
     // line (nvmepdo.c), never the controller's
     if (DevExt->VmdChildCfg != NULL) {
@@ -2936,7 +3964,15 @@ BOOLEAN HwResetBus(IN PVOID DeviceExtension, IN ULONG PathId)
 
     // This adapter advertises one path. Retire its tracked SRBs individually
     // so a RESET_BUS SRB delivered through HwStartIo can complete separately.
+#ifdef NVMEWIN_W9X
+    if (PathId != 0 || !NvmeResetForPort(DevExt)) return FALSE;
+    // A split submission withholds NextRequest until its parent ends.
+    // A synchronous reset has no later completion or recovery tick to send it.
+    if (!DevExt->Stopped) NvmeNextRequest(DevExt);
+    return TRUE;
+#else
     return PathId == 0 ? NvmeResetForPort(DevExt) : FALSE;
+#endif
 }
 
 static VOID NvmeStopForPort(IN PHW_DEVICE_EXTENSION DevExt)
@@ -2944,9 +3980,17 @@ static VOID NvmeStopForPort(IN PHW_DEVICE_EXTENSION DevExt)
     BOOLEAN stopped;
 
     DevExt->HpPortStopped = TRUE;
+#ifdef NVMEWIN_W9X
+    if (DevExt->SplitActiveSrb != NULL) DevExt->HpDmaStopped = FALSE;
+#endif
     DevExt->HpSettingUp = TRUE;
     DevExt->HpSetupUsec = NVMEWIN_HOTPLUG_SETUP_USEC;
     DevExt->HpSetupFailed = FALSE;
+#if !defined(NVMEWIN_W9X)
+    // Keep the controller quiet when disarming gives the INTx line back.
+    if (DevExt->Msi.Mode != MSIX_MODE_NONE) NvmeIntMask(DevExt, 0xFFFFFFFF);
+    NvmeMsiDisarm(DevExt);
+#endif
     stopped = NvmeShutdownController(DevExt);
     DevExt->HpSettingUp = FALSE;
 #ifdef NVMEWIN_W9X
@@ -3004,7 +4048,13 @@ SCSI_ADAPTER_CONTROL_STATUS HwAdapterControl(
             NvmeStopForPort(DevExt);
             break;
 
+#ifdef NVMEWIN_W9X
         case ScsiRestartAdapter:
+#else
+        case ScsiRestartAdapter: {
+            BOOLEAN restarted;
+#endif
+
             // Restart the adapter - reinitialize controller
 #ifdef NVMEWIN_DBG
             ScsiDebugPrint(0, "RDC NVMe driver for Windows: ScsiRestartAdapter - reinitializing\n");
@@ -3012,7 +4062,13 @@ SCSI_ADAPTER_CONTROL_STATUS HwAdapterControl(
             // Controller was shut down (and maybe powered off): set it up again
             // (behind an Intel VMD: the domain first)
             DevExt->HpPortStopped = FALSE;
+#ifdef NVMEWIN_W9X
             if (!DevExt->HpRecovering && NvmeVmdRestore(DevExt) && NvmeReinitialize(DevExt)) {
+#else
+            NvmeMsiResync(DevExt);
+            restarted = (BOOLEAN)(!DevExt->HpRecovering && NvmeVmdRestore(DevExt) && NvmeReinitialize(DevExt));
+            if (restarted) {
+#endif
                 NvmeNextRequest(DevExt);
                 status = ScsiAdapterControlSuccess;
             } else {
@@ -3021,6 +4077,9 @@ SCSI_ADAPTER_CONTROL_STATUS HwAdapterControl(
             }
             NvmeArmHotPlug(DevExt);
             break;
+#ifndef NVMEWIN_W9X
+        }
+#endif
 
         default:
             status = ScsiAdapterControlUnsuccessful;
@@ -3055,6 +4114,9 @@ BOOLEAN HwAdapterState(
         // Restore adapter state - reinitialize after power up
 #ifdef NVMEWIN_DBG
         ScsiDebugPrint(0, "RDC NVMe driver for Windows: HwAdapterState - restoring state\n");
+#endif
+#if !defined(NVMEWIN_W9X)
+        NvmeMsiResync(DevExt);
 #endif
         // Reinitialize the controller (also done by the next request)
         if (DevExt->Stopped) {

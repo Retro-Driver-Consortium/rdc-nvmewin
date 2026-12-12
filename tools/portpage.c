@@ -28,6 +28,9 @@
  * "<exe> /t <controller index> <out file> [apply items]" is the scripted
  * form, as PortPageTest. nvmecfg also takes "/ns <controller index> <out
  * file> <action>" for namespace administration (see PpExeNs).
+ * "nvmecfg.exe /diag <out file> [/trace]" runs the Windows 9x diagnostic scan
+ * and writes its display lines. /trace appends to <out file>.trc.
+ * It exits 0 on a snapshot and 1 on failure.
  *
  * Copyright (c) 2026 ages2001
  */
@@ -40,6 +43,11 @@
 #endif
 #include <winioctl.h>
 #include <ntddscsi.h>
+
+#if defined(PP_EXE) && defined(PP_NVME)
+#include <stdarg.h>
+#include "portdiag9x.h"
+#endif
 
 #if defined(PP_AHCI)
 #define PP_SERVICE      "AHCIWIN"
@@ -479,6 +487,39 @@ static PP_CTL PpCtl[PP_MAX_OTHERS];
 static int PpCtlCount;
 static BOOL Pp9x;
 
+#ifdef PP_NVME
+static HANDLE PpTraceFile = INVALID_HANDLE_VALUE;
+static DWORD PpTraceNumber;
+
+static void PpTrace(const char *format, ...)
+{
+    char line[256];
+    int length;
+    DWORD count;
+    va_list args;
+
+    if (PpTraceFile == INVALID_HANDLE_VALUE) return;
+    length = wsprintfA(line, "T %lu ", ++PpTraceNumber);
+    va_start(args, format);
+    length += wvsprintfA(line + length, format, args);
+    va_end(args);
+    line[length++] = '\r';
+    line[length++] = '\n';
+    WriteFile(PpTraceFile, line, length, &count, NULL);
+    FlushFileBuffers(PpTraceFile);
+}
+#endif
+
+static void PpReadRegString9x(HKEY key, const char *name, char *value, DWORD capacity)
+{
+    DWORD type, n = capacity - 1;
+
+    if (RegQueryValueExA(key, name, NULL, &type, (LPBYTE)value, &n) != ERROR_SUCCESS ||
+        type != REG_SZ || n >= capacity)
+        n = 0;
+    value[n] = 0;
+}
+
 static HANDLE PpOpenPort(int port)
 {
     char name[32];
@@ -540,20 +581,20 @@ static void PpFindControllers(void)
     {
         static const char *classes[] = { "SCSIAdapter", "hdc" };
         int cl;
+#ifdef PP_NVME
+        PpTrace("class-key scan enter");
+#endif
         for (cl = 0; cl < 2; cl++) {
             for (i = 0; i < 100 && PpCtlCount < PP_MAX_OTHERS; i++) {
                 PP_CTL *c = &PpCtl[PpCtlCount];
                 wsprintfA(key, "System\\CurrentControlSet\\Services\\Class\\%s\\%04d", classes[cl], i);
                 if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, key, 0, KEY_READ, &k) != ERROR_SUCCESS) continue;
-                n = sizeof(value);
-                value[0] = 0;
-                if (RegQueryValueExA(k, "PortDriver", NULL, &type, (LPBYTE)value, &n) != ERROR_SUCCESS) value[0] = 0;
+                PpReadRegString9x(k, "PortDriver", value, sizeof(value));
                 if (lstrcmpiA(value, PP_MPD) == 0 || lstrcmpiA(value, PP_MPD_OLD) == 0) {
                     memset(c, 0, sizeof(*c));
                     c->Port = -1;
                     lstrcpyA(c->Key, key);
-                    n = sizeof(c->Name) - 16;
-                    if (RegQueryValueExA(k, "DriverDesc", NULL, &type, (LPBYTE)c->Name, &n) != ERROR_SUCCESS) c->Name[0] = 0;
+                    PpReadRegString9x(k, "DriverDesc", c->Name, sizeof(c->Name) - 15);
                     wsprintfA(value, " (%s\\%04d)", classes[cl], i);
                     PpAppend(c->Name, value, sizeof(c->Name));
                     PpCtlCount++;
@@ -561,6 +602,9 @@ static void PpFindControllers(void)
                 RegCloseKey(k);
             }
         }
+#ifdef PP_NVME
+        PpTrace("class-key scan done controllers=%d", PpCtlCount);
+#endif
     }
 }
 #endif
@@ -1546,6 +1590,643 @@ static PP_PAGE PpPg;
 static int PpSel = -1;
 static BOOL PpDirty;
 
+#ifdef PP_NVME
+/* Win32 ASPI request layouts from the Windows 98 DDK wnaspi32.h (x86). */
+#define PP_ASPI_GET_DEVICE   0x01
+#define PP_ASPI_EXEC         0x02
+#define PP_ASPI_PENDING      0x00
+#define PP_ASPI_COMPLETE     0x01
+#define PP_ASPI_EVENT_IN     0x48
+#define PP_ASPI_WAIT_MS      2000
+#define PP_ASPI_SCAN_MS      8000
+#define PP_ASPI_TRACE_LIMIT  64
+#define PP_ASPI_PAGE_SIZE    64
+#define PP_ASPI_DATA_SIZE    (PP_ASPI_PAGE_SIZE > NVME_DIAG_SPLIT_SIZE ? PP_ASPI_PAGE_SIZE : NVME_DIAG_SPLIT_SIZE)
+#define PP_VSD_WAIT_MS       12000
+#define PP_DIAG_TIMER       1
+
+typedef DWORD (WINAPI *PP_ASPI_INFO)(void);
+typedef DWORD (WINAPI *PP_ASPI_SEND)(void *);
+
+typedef struct {
+    BYTE Cmd;
+    volatile BYTE Status;
+    BYTE Adapter, Flags;
+    DWORD Reserved;
+    BYTE Target, Lun, DeviceType, Pad;
+} PP_ASPI_DEVICE;
+
+typedef struct {
+    BYTE Cmd;
+    volatile BYTE Status;
+    BYTE Adapter, Flags;
+    DWORD Reserved;
+    BYTE Target, Lun;
+    WORD Pad;
+    DWORD BufferLength;
+    BYTE *Buffer;
+    BYTE SenseLength, CdbLength, HostStatus, TargetStatus;
+    HANDLE Event;
+    DWORD Reserved2;
+    BYTE Reserved3[16], Cdb[16], Sense[16];
+} PP_ASPI_REQUEST;
+
+typedef struct {
+    PP_ASPI_DEVICE Device;
+    PP_ASPI_REQUEST Request;
+    DWORD Data[(PP_ASPI_DATA_SIZE + sizeof(DWORD) - 1) / sizeof(DWORD)];
+    HANDLE Event;
+    BOOL TimedOut;
+} PP_ASPI_SCAN;
+
+typedef struct {
+    int Status, HostStatus, TargetStatus, Parsed; /* -1 means unavailable or skipped. */
+} PP_ASPI_READ_TRACE;
+
+typedef struct {
+    int Controller;
+    BOOL Vsd;
+    BYTE Adapter, Target, Lun, Bus, Dev, Fn;
+    BYTE Data[NVME_DIAG_SPLIT_SIZE];
+} PP_DIAG_RESULT;
+
+static PP_DIAG_RESULT PpDiagResults[PP_MAX_OTHERS];
+static int PpDiagCount;
+static const char *PpDiagReason = "scan could not start";
+static const char *PpVsdReason;
+static HANDLE PpDiagThread;
+static volatile BOOL PpDiagStop;
+static BOOL PpDiagClosing;
+
+static int PpDiagHexByte(const char *s)
+{
+    int i, value = 0;
+    for (i = 0; i < 2; i++) {
+        char c = PpUpper(s[i]);
+        int digit = PpIsDigit(c) ? c - '0' : c - 'A' + 10;
+        if (!PpIsDigit(c) && (c < 'A' || c > 'F')) return -1;
+        value = value * 16 + digit;
+    }
+    return value;
+}
+
+static void PpDiagLocations(PP_LOC *locations)
+{
+    static const char classPath[] = "System\\CurrentControlSet\\Services\\Class\\";
+    HKEY pci, device, instance;
+    char dev[256], inst[256], driver[64], bdf[24];
+    DWORD i, j;
+    int k, seen[PP_MAX_OTHERS];
+
+    PpTrace("Enum\\PCI scan enter");
+    memset(locations, 0, sizeof(*locations) * PP_MAX_OTHERS);
+    memset(seen, 0, sizeof(seen));
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Enum\\PCI", 0, KEY_READ, &pci) != ERROR_SUCCESS) {
+        PpTrace("Enum\\PCI scan leave (key unavailable)");
+        return;
+    }
+    for (i = 0; i < 512 && RegEnumKeyA(pci, i, dev, sizeof(dev)) == ERROR_SUCCESS; i++) {
+        if (RegOpenKeyExA(pci, dev, 0, KEY_READ, &device) != ERROR_SUCCESS) continue;
+        for (j = 0; j < 256 && RegEnumKeyA(device, j, inst, sizeof(inst)) == ERROR_SUCCESS; j++) {
+            int bus, dd, fn;
+            if (RegOpenKeyExA(device, inst, 0, KEY_READ, &instance) != ERROR_SUCCESS) continue;
+            PpReadRegString9x(instance, "Driver", driver, sizeof(driver));
+            RegCloseKey(instance);
+            if (driver[0] == 0) continue;
+            for (k = 0; k < PpCtlCount; k++) {
+                if (lstrcmpiA(driver, PpCtl[k].Key + sizeof(classPath) - 1) == 0) break;
+            }
+            if (k == PpCtlCount) continue;
+            /* A bridge path without a bus number cannot establish a BDF. */
+            locations[k].Pci = FALSE;
+            if (++seen[k] != 1 || lstrlenA(inst) != 21) continue;
+            bus = PpDiagHexByte(inst + 4);
+            dd = PpDiagHexByte(inst + 11);
+            fn = PpDiagHexByte(inst + 19);
+            if (bus < 0 || dd < 0 || dd > 31 || fn < 0 || fn > 7) continue;
+            wsprintfA(bdf, "BUS_%02X&DEV_%02X&FUNC_%02X", bus, dd, fn);
+            if (lstrcmpiA(inst, bdf) != 0) continue;
+            locations[k].Pci = TRUE;
+            locations[k].Bus = bus;
+            locations[k].Dev = dd;
+            locations[k].Fn = fn;
+        }
+        RegCloseKey(device);
+    }
+    RegCloseKey(pci);
+    PpTrace("Enum\\PCI scan leave");
+}
+
+static int PpDiagController(const PP_LOC *locations, const PP_DIAG_RESULT *r)
+{
+    int i, match = -1;
+    for (i = 0; i < PpCtlCount; i++) {
+        const PP_LOC *l = &locations[i];
+        if (l->Pci && l->Bus == r->Bus && l->Dev == r->Dev && l->Fn == r->Fn) {
+            if (match >= 0) return -1;
+            match = i;
+        }
+    }
+    return match;
+}
+
+static BOOL PpAspiWait(volatile BYTE *status, HANDLE event)
+{
+    DWORD started = GetTickCount();
+    if (event != NULL && WaitForSingleObject(event, PP_ASPI_WAIT_MS) != WAIT_OBJECT_0)
+        return FALSE;
+    while (*status == PP_ASPI_PENDING) {
+        if (GetTickCount() - started >= PP_ASPI_WAIT_MS) return FALSE;
+        Sleep(10);
+    }
+    return TRUE;
+}
+
+static BOOL PpAspiRead(PP_ASPI_SEND send, PP_ASPI_SCAN *scan,
+                       const BYTE *cdb, BYTE cdbLength, BYTE *data, DWORD length,
+                       int (*parse)(const BYTE *, unsigned), PP_ASPI_READ_TRACE *trace)
+{
+    PP_ASPI_REQUEST *s = &scan->Request;
+    int parsed = -1;
+
+    if (length > sizeof(scan->Data)) return FALSE;
+    memset(s, 0, sizeof(*s));
+    memset(scan->Data, 0, length);
+    s->Cmd = PP_ASPI_EXEC;
+    s->Adapter = scan->Device.Adapter;
+    s->Target = scan->Device.Target;
+    s->Lun = scan->Device.Lun;
+    s->Flags = PP_ASPI_EVENT_IN;
+    s->BufferLength = length;
+    s->Buffer = (BYTE *)scan->Data;
+    s->SenseLength = 14;
+    s->CdbLength = cdbLength;
+    s->Event = scan->Event;
+    memcpy(s->Cdb, cdb, cdbLength);
+    ResetEvent(scan->Event);
+    if (send(s) == PP_ASPI_PENDING && !PpAspiWait(&s->Status, scan->Event)) {
+        scan->TimedOut = TRUE;
+    } else if (s->Status == PP_ASPI_COMPLETE && s->HostStatus == 0 && s->TargetStatus == 0) {
+        memcpy(data, scan->Data, length);
+        parsed = parse(data, length);
+    }
+    if (trace != NULL) {
+        trace->Status = s->Status;
+        if (!scan->TimedOut) {
+            trace->HostStatus = s->HostStatus;
+            trace->TargetStatus = s->TargetStatus;
+        }
+        trace->Parsed = parsed;
+    }
+    return parsed > 0;
+}
+
+static BOOL PpAspiCanScan(const PP_ASPI_SCAN *scan, DWORD started)
+{
+    return !PpDiagStop && !scan->TimedOut && GetTickCount() - started < PP_ASPI_SCAN_MS;
+}
+
+static BOOL PpAspiListsIdentity(const BYTE *page, unsigned length)
+{
+    unsigned i, end;
+    if (length < 4 || page[0] != 0 || page[1] != 0) return FALSE;
+    end = 4 + ((unsigned)page[2] << 8) + page[3];
+    if (end > length) end = length;
+    for (i = 4; i < end; i++) {
+        if (page[i] == NVME_DIAG_VPD) return TRUE;
+    }
+    return FALSE;
+}
+
+static void PpAspiScan(PP_ASPI_SEND send, int adapters, PP_ASPI_SCAN *scan)
+{
+    static const PP_ASPI_READ_TRACE skipped = { -1, -1, -1, -1 };
+    PP_ASPI_DEVICE *dev = &scan->Device;
+    PP_LOC locations[PP_MAX_OTHERS];
+    DWORD started = GetTickCount();
+    int ha, target, lun, i;
+    unsigned traceLines = 0;
+
+    PpDiagLocations(locations);
+    PpDiagReason = "no NVMEWIN target answered";
+    for (ha = 0; ha < adapters; ha++) {
+        for (target = 0; target < 8; target++) {
+            for (lun = 0; lun < 8; lun++) {
+                PP_DIAG_RESULT result;
+                BYTE page[PP_ASPI_PAGE_SIZE];
+                BYTE cdb[10];
+                BOOL trace = PpTraceFile != INVALID_HANDLE_VALUE && traceLines < PP_ASPI_TRACE_LIMIT;
+                BOOL stop = TRUE;
+                PP_ASPI_READ_TRACE pages = skipped, identity = skipped, split = skipped, legacy = skipped;
+
+                if (!PpAspiCanScan(scan, started)) goto stopped;
+                memset(dev, 0, sizeof(*dev));
+                dev->Cmd = PP_ASPI_GET_DEVICE;
+                dev->Adapter = (BYTE)ha;
+                dev->Target = (BYTE)target;
+                dev->Lun = (BYTE)lun;
+                if (send(dev) == PP_ASPI_PENDING && !PpAspiWait(&dev->Status, NULL)) {
+                    scan->TimedOut = TRUE;
+                    goto target_done;
+                }
+                if (dev->Status != PP_ASPI_COMPLETE || dev->DeviceType != 0) goto next_target;
+                if (!PpAspiCanScan(scan, started)) goto target_done;
+                memset(cdb, 0, sizeof(cdb));
+                cdb[0] = NVME_DIAG_INQUIRY;
+                cdb[1] = 1;
+                cdb[4] = sizeof(page);
+                if (!PpAspiRead(send, scan, cdb, 6, page, sizeof(page),
+                                PpAspiListsIdentity, trace ? &pages : NULL)) goto next_target;
+                if (!PpAspiCanScan(scan, started)) goto target_done;
+                cdb[2] = NVME_DIAG_VPD;
+                cdb[4] = NVME_DIAG_ID_SIZE;
+                if (!PpAspiRead(send, scan, cdb, 6, page, NVME_DIAG_ID_SIZE,
+                                NvmeDiagParseIdentity9x, trace ? &identity : NULL)) goto next_target;
+
+                result.Adapter = dev->Adapter;
+                result.Target = dev->Target;
+                result.Lun = dev->Lun;
+                result.Vsd = FALSE;
+                result.Bus = page[13];
+                result.Dev = page[14];
+                result.Fn = page[15];
+                for (i = 0; i < PpDiagCount; i++) {
+                    const PP_DIAG_RESULT *r = &PpDiagResults[i];
+                    if (r->Bus == result.Bus && r->Dev == result.Dev && r->Fn == result.Fn) break;
+                }
+                if (i != PpDiagCount) goto next_target;
+                result.Controller = PpDiagController(locations, &result);
+                if (!PpAspiCanScan(scan, started)) goto target_done;
+                memset(cdb, 0, sizeof(cdb));
+                cdb[0] = NVME_DIAG_READ_BUFFER;
+                cdb[1] = NVME_DIAG_MODE;
+                cdb[2] = NVME_DIAG_BUFFER_ID;
+                cdb[8] = sizeof(result.Data);
+                PpDiagReason = "NVMEWIN target did not return a valid snapshot";
+                if (!PpAspiRead(send, scan, cdb, 10, result.Data, sizeof(result.Data),
+                                NvmeDiagParseSplit9x, trace ? &split : NULL)) {
+                    if (!PpAspiCanScan(scan, started)) goto target_done;
+                    cdb[8] = NVME_DIAG_SIZE;
+                    if (!PpAspiRead(send, scan, cdb, 10, result.Data, NVME_DIAG_SIZE,
+                                    NvmeDiagParse9x, trace ? &legacy : NULL)) goto next_target;
+                }
+                PpDiagResults[PpDiagCount++] = result;
+                if (PpDiagCount == PP_MAX_OTHERS) goto target_done;
+next_target:
+                stop = FALSE;
+target_done:
+                if (trace) {
+                    PpTrace("ASPI %d:%d:%d GET DEVICE srb=%u type=%u INQUIRY pages=%d/%d/%d/%d identity=%d/%d/%d/%d "
+                            "READ BUFFER split=%d/%d/%d/%d legacy=%d/%d/%d/%d (SRB/host/target/parse)",
+                            ha, target, lun, dev->Status, dev->DeviceType,
+                            pages.Status, pages.HostStatus, pages.TargetStatus, pages.Parsed,
+                            identity.Status, identity.HostStatus, identity.TargetStatus, identity.Parsed,
+                            split.Status, split.HostStatus, split.TargetStatus, split.Parsed,
+                            legacy.Status, legacy.HostStatus, legacy.TargetStatus, legacy.Parsed);
+                    traceLines++;
+                }
+                if (stop) goto stopped;
+            }
+        }
+    }
+stopped:
+    if (scan->TimedOut) PpDiagReason = "ASPI request timed out";
+    else if (GetTickCount() - started >= PP_ASPI_SCAN_MS) PpDiagReason = "ASPI scan timed out";
+}
+
+static void PpAspiProbe(void)
+{
+    static const char dllName[] = "\\wnaspi32.dll";
+    static PP_ASPI_SCAN *timedOutScan;
+    char path[MAX_PATH];
+    UINT n = GetSystemDirectoryA(path, sizeof(path));
+    UINT oldMode;
+    HMODULE dll;
+    PP_ASPI_INFO info;
+    PP_ASPI_SEND send;
+    DWORD support, error;
+    BOOL freed;
+
+    if (timedOutScan != NULL) {
+        PpDiagReason = "ASPI request timed out";
+        return;
+    }
+    PpDiagReason = "system ASPI provider unavailable";
+    if (n == 0 || n >= sizeof(path) || n + sizeof(dllName) > sizeof(path)) return;
+    if (path[n - 1] == '\\') n--;
+    lstrcpyA(path + n, dllName);
+    oldMode = SetErrorMode(SEM_FAILCRITICALERRORS);
+    PpTrace("ASPI LoadLibrary enter");
+    if (PpTraceFile != INVALID_HANDLE_VALUE) SetLastError(0);
+    dll = LoadLibraryA(path);
+    error = PpTraceFile != INVALID_HANDLE_VALUE ? GetLastError() : 0;
+    PpTrace("ASPI LoadLibrary result=0x%08lX GetLastError=%lu", (DWORD)(ULONG_PTR)dll, error);
+    SetErrorMode(oldMode);
+    if (dll == NULL) return;
+    info = (PP_ASPI_INFO)GetProcAddress(dll, "GetASPI32SupportInfo");
+    send = (PP_ASPI_SEND)GetProcAddress(dll, "SendASPI32Command");
+    if (info != NULL && send != NULL) {
+        support = info();
+        if (((support >> 8) & 0xFF) != PP_ASPI_COMPLETE) {
+            PpDiagReason = "ASPI did not report any usable adapters";
+        } else if ((support & 0xFF) == 0) {
+            PpDiagReason = "ASPI reports no adapters";
+        } else {
+            HANDLE heap = GetProcessHeap();
+            PP_ASPI_SCAN *scan = (PP_ASPI_SCAN *)HeapAlloc(heap, HEAP_ZERO_MEMORY, sizeof(*scan));
+            PpDiagReason = "could not allocate ASPI request storage";
+            if (scan != NULL) {
+                PpDiagReason = "could not create ASPI completion event";
+                scan->Event = CreateEventA(NULL, TRUE, FALSE, NULL);
+                if (scan->Event != NULL) {
+                    BOOL closed;
+                    PpTrace("ASPI scan enter");
+                    PpAspiScan(send, support & 0xFF, scan);
+                    PpTrace("ASPI scan leave");
+                    /* ASPI may still use the request, buffer, event and DLL.
+                       Process exit cleans them up. Close only joins the worker. */
+                    if (scan->TimedOut) {
+                        timedOutScan = scan;
+                        return;
+                    }
+                    PpTrace("ASPI event CloseHandle enter");
+                    closed = CloseHandle(scan->Event);
+                    PpTrace("ASPI event CloseHandle leave return=%d", closed);
+                }
+                HeapFree(heap, 0, scan);
+            }
+        }
+    }
+    PpTrace("ASPI FreeLibrary enter");
+    freed = FreeLibrary(dll);
+    PpTrace("ASPI FreeLibrary leave return=%d", freed);
+}
+
+static void PpVsdTraceBytes(const char *field, const BYTE *data, unsigned length)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    char bytes[3 * 64 + 1];
+    unsigned i, n = 0;
+
+    for (i = 0; i < length; i++) {
+        if (i != 0) bytes[n++] = ' ';
+        bytes[n++] = hex[data[i] >> 4];
+        bytes[n++] = hex[data[i] & 0x0F];
+    }
+    bytes[n] = 0;
+    PpTrace("VSD %s (%u bytes) %s", field, length, bytes);
+}
+
+static void PpVsdFormatFailure(char *line, const BYTE *failure)
+{
+    const char *cdb;
+
+    if (failure == NULL) {
+        lstrcpyA(line, "VSD failed (driver supplied no failure details)");
+        return;
+    }
+    switch (failure[NVME_VSD_FAIL_OPCODE]) {
+    case NVME_DIAG_INQUIRY: cdb = "INQUIRY"; break;
+    case NVME_DIAG_READ_BUFFER: cdb = "READ BUFFER"; break;
+    default: cdb = "none"; break;
+    }
+    wsprintfA(line, "VSD failed: stage %u ior=0x%04X srb=0x%02X scsi=0x%02X "
+             "sense=%02X/%02X/%02X cdb=%s reason=%u detail=0x%08lX",
+             failure[NVME_VSD_FAIL_STAGE],
+             failure[NVME_VSD_FAIL_IOR] | (failure[NVME_VSD_FAIL_IOR + 1] << 8),
+             failure[NVME_VSD_FAIL_SRB], failure[NVME_VSD_FAIL_SCSI],
+             failure[NVME_VSD_FAIL_KEY], failure[NVME_VSD_FAIL_ASC], failure[NVME_VSD_FAIL_ASCQ],
+             cdb, failure[NVME_VSD_FAIL_REASON],
+             (DWORD)NvmeDiagGet32(failure + NVME_VSD_FAIL_DETAIL));
+}
+
+static BOOL PpVsdControl(HANDLE h, DWORD code, BYTE *token, NVME_VSD_DIAG_REPLY *reply,
+                         DWORD *count, DWORD *error)
+{
+    BOOL ok;
+
+    *count = PP_VSD_COUNT_CANARY;
+    memset(reply, PP_VSD_REPLY_CANARY, sizeof(*reply));
+    PpTrace("VSD DeviceIoControl enter code=0x%08lX", code);
+    if (PpTraceFile != INVALID_HANDLE_VALUE) SetLastError(0);
+    ok = DeviceIoControl(h, code, code == NVME_VSD_DIAG_START ? NULL : token,
+                         code == NVME_VSD_DIAG_START ? 0 : NVME_VSD_DIAG_TOKEN_SIZE,
+                         reply, sizeof(*reply), count, NULL);
+    *error = (ok != TRUE || PpTraceFile != INVALID_HANDLE_VALUE) ? GetLastError() : 0;
+    PpTrace("VSD DeviceIoControl leave code=0x%08lX return=%d GetLastError=%lu count=%lu reply.Status=0x%02X",
+            code, ok, *error, *count, reply->Status);
+    if (PpTraceFile != INVALID_HANDLE_VALUE) {
+        if (ok == TRUE && PpVsdReplyWritten(reply, *count) && reply->Status == NVME_VSD_DIAG_FAILED) {
+            char failure[144];
+            const BYTE *details = PpVsdFailure(reply, *count);
+            const BYTE *io = reply->Snapshot;
+            unsigned dump = io[NVME_VSD_FAIL_DUMP_LENGTH];
+            PpVsdFormatFailure(failure, details);
+            PpTrace("%s", failure);
+            if (details && dump != 0 && dump <= NVME_VSD_FAIL_DUMP_MAX) {
+                unsigned flags = io[NVME_VSD_FAIL_IO_FLAGS];
+                PpTrace("VSD DataTransferLength submitted=%lu completed=%lu IOR_xfer_count=%lu "
+                        "SRB changed=%u SRB buffer changed=%u IOR buffer changed=%u double buffer=%u",
+                        (DWORD)NvmeDiagGet32(io + NVME_VSD_FAIL_REQ_LENGTH),
+                        (DWORD)NvmeDiagGet32(details + NVME_VSD_FAIL_DETAIL),
+                        (DWORD)NvmeDiagGet32(io + NVME_VSD_FAIL_IOR_COUNT),
+                        !!(flags & NVME_VSD_FAIL_SRB_MOVED), !!(flags & NVME_VSD_FAIL_SRB_DATA_MOVED),
+                        !!(flags & NVME_VSD_FAIL_IOR_DATA_MOVED), !!(flags & NVME_VSD_FAIL_DOUBLE_BUFFER));
+                PpVsdTraceBytes("original data buffer", io + NVME_VSD_FAIL_DUMP, dump);
+            }
+        }
+        PpTrace("VSD NvmeDiagParseIdentity9x=%d NvmeDiagParse9x=%d",
+                NvmeDiagParseIdentity9x(reply->Identity, sizeof(reply->Identity)),
+                NvmeDiagParse9x(reply->Snapshot, sizeof(reply->Snapshot)));
+        /* Both wire fields are shorter than the requested dump limits. */
+        PpVsdTraceBytes("Identity", reply->Identity, sizeof(reply->Identity) < 24 ? sizeof(reply->Identity) : 24);
+        PpVsdTraceBytes("Snapshot", reply->Snapshot, sizeof(reply->Snapshot) < 64 ? sizeof(reply->Snapshot) : 64);
+    }
+    return ok;
+}
+
+static void PpVsdProbe(void)
+{
+    static char errorReason[144];
+    NVME_VSD_DIAG_REPLY reply;
+    BYTE token[NVME_VSD_DIAG_TOKEN_SIZE];
+    DWORD code = NVME_VSD_DIAG_START, count, started, error;
+    HANDLE h;
+    BOOL closed;
+
+    PpTrace("VSD CreateFile enter");
+    if (PpTraceFile != INVALID_HANDLE_VALUE) SetLastError(0);
+    h = CreateFileA("\\\\.\\NVMEWVSD", 0, 0, NULL, OPEN_EXISTING, 0, NULL);
+    error = (h == INVALID_HANDLE_VALUE || PpTraceFile != INVALID_HANDLE_VALUE) ? GetLastError() : 0;
+    PpTrace("VSD CreateFile result=0x%08lX GetLastError=%lu", (DWORD)(ULONG_PTR)h, error);
+    if (h == INVALID_HANDLE_VALUE) {
+        wsprintfA(errorReason, "VSD not loaded (GetLastError=%lu)", error);
+        PpVsdReason = errorReason;
+        return;
+    }
+    started = GetTickCount();
+    PpVsdReason = "VSD request timed out";
+    while (!PpDiagStop && GetTickCount() - started < PP_VSD_WAIT_MS) {
+        if (PpVsdControl(h, code, token, &reply, &count, &error) != TRUE) {
+            wsprintfA(errorReason, "%s (GetLastError=%lu)",
+                      error == ERROR_BUSY ? "VSD diagnostic request busy" : "VSD diagnostic IOCTL failed", error);
+            PpVsdReason = errorReason;
+            break;
+        }
+        if (!PpVsdReplyWritten(&reply, count)) {
+            PpVsdReason = "VSD diagnostics not supported by this NVMEWVSD.VXD (older driver)";
+            break;
+        }
+        if (reply.Status == NVME_VSD_DIAG_PENDING) {
+            memcpy(token, reply.Token, sizeof(token));
+            code = NVME_VSD_DIAG_POLL;
+            Sleep(25);
+            continue;
+        }
+        if (reply.Status == NVME_VSD_DIAG_BUSY && code == NVME_VSD_DIAG_POLL) {
+            Sleep(25);
+            continue;
+        }
+        code = NVME_VSD_DIAG_START; /* Terminal reply released the token. */
+        PpVsdReason = "VSD did not return a valid snapshot";
+        if (reply.Status == NVME_VSD_DIAG_NO_DISK) {
+            PpVsdReason = "VSD has no claimed NVMEWIN disk";
+        } else if (reply.Status == NVME_VSD_DIAG_BUSY) {
+            PpVsdReason = "VSD diagnostic request busy";
+        } else if (reply.Status == NVME_VSD_DIAG_FAILED) {
+            PpVsdFormatFailure(errorReason, PpVsdFailure(&reply, count));
+            PpVsdReason = errorReason;
+        } else if (reply.Status == NVME_VSD_DIAG_READY &&
+                   NvmeDiagParseIdentity9x(reply.Identity, sizeof(reply.Identity)) &&
+                   NvmeDiagParse9x(reply.Snapshot, sizeof(reply.Snapshot))) {
+            PP_LOC locations[PP_MAX_OTHERS];
+            PP_DIAG_RESULT *r = &PpDiagResults[0];
+            r->Vsd = TRUE;
+            r->Bus = reply.Identity[13];
+            r->Dev = reply.Identity[14];
+            r->Fn = reply.Identity[15];
+            memcpy(r->Data, reply.Snapshot, sizeof(reply.Snapshot));
+            PpDiagLocations(locations);
+            r->Controller = PpDiagController(locations, r);
+            PpDiagCount = 1;
+        }
+        break;
+    }
+    if (code == NVME_VSD_DIAG_POLL)
+        PpVsdControl(h, NVME_VSD_DIAG_CANCEL, token, &reply, &count, &error);
+    PpTrace("VSD CloseHandle enter");
+    closed = CloseHandle(h);
+    PpTrace("VSD CloseHandle leave return=%d", closed);
+}
+
+static DWORD WINAPI PpDiagScanThread(void *unused)
+{
+    (void)unused;
+    PpAspiProbe();
+    if (PpDiagCount == 0 && !PpDiagStop) PpVsdProbe();
+    return 0;
+}
+
+typedef struct {
+    HANDLE File;
+    BOOL Failed;
+} PP_DIAG_OUTPUT;
+
+static void PpDiagAdd(PP_DIAG_OUTPUT *output, const char *line)
+{
+    if (output == NULL) {
+        SendMessageA(PpPg.List, LB_ADDSTRING, 0, (LPARAM)line);
+    } else {
+        DWORD count, length = lstrlenA(line);
+        if (!WriteFile(output->File, line, length, &count, NULL) || count != length ||
+            !WriteFile(output->File, "\r\n", 2, &count, NULL) || count != 2)
+            output->Failed = TRUE;
+    }
+}
+
+static void PpDiagShowResult(PP_DIAG_OUTPUT *output, const PP_DIAG_RESULT *r)
+{
+    static const char * const reasons[] = { "none", "IRQ=0", "no usable IRQ", "INTx disabled",
+                                           "VMD remap", "missed interrupts" };
+    char line[144];
+    const BYTE *d = r->Data;
+    ULONG bytes, flags, why;
+
+    PpTrace("snapshot format enter");
+    bytes = NvmeDiagGet32(d + NVME_DIAG_MAX_TRANSFER);
+    flags = NvmeDiagGet32(d + NVME_DIAG_FLAGS);
+    why = NvmeDiagGet32(d + NVME_DIAG_POLL_WHY);
+    if (r->Vsd) {
+        wsprintfA(line, "%sPCI %u.%u.%u / VSD (NVMEWVSD.VXD)", r->Controller < 0 ? "Unmatched " : "",
+                  (UINT)r->Bus, (UINT)r->Dev, (UINT)r->Fn);
+    } else {
+        wsprintfA(line, "%sPCI %u.%u.%u / ASPI %u:%u:%u", r->Controller < 0 ? "Unmatched " : "",
+                  (UINT)r->Bus, (UINT)r->Dev, (UINT)r->Fn, (UINT)r->Adapter, (UINT)r->Target, (UINT)r->Lun);
+    }
+    PpDiagAdd(output, line);
+    wsprintfA(line, "  Max transfer %lu bytes (%lu.%03lu KiB)", bytes, bytes / 1024, (bytes % 1024) * 1000 / 1024);
+    PpDiagAdd(output, line);
+    wsprintfA(line, "  Polling %s (%s, %lu), flags 0x%08lX", (flags & NVME_DIAG_POLLING) ? "yes" : "no",
+              why < sizeof(reasons) / sizeof(reasons[0]) ? reasons[why] : "unknown", why, flags);
+    PpDiagAdd(output, line);
+    wsprintfA(line, "  Interrupts %lu", (ULONG)NvmeDiagGet32(d + NVME_DIAG_INTERRUPTS));
+    PpDiagAdd(output, line);
+    wsprintfA(line, "  Largest SRB %lu bytes", (ULONG)NvmeDiagGet32(d + NVME_DIAG_LARGEST_SRB));
+    PpDiagAdd(output, line);
+    wsprintfA(line, "  SRBs <= 63 KiB   %lu", (ULONG)NvmeDiagGet32(d + NVME_DIAG_SMALL_SRBS));
+    PpDiagAdd(output, line);
+    wsprintfA(line, "  SRBs > 512 KiB   %lu", (ULONG)NvmeDiagGet32(d + NVME_DIAG_LARGE_SRBS));
+    PpDiagAdd(output, line);
+    wsprintfA(line, "  SRBs rejected (transfer limit)   %lu", (ULONG)NvmeDiagGet32(d + NVME_DIAG_REJECTED_SRBS));
+    PpDiagAdd(output, line);
+    if (NvmeDiagGet32(d + 12) == NVME_DIAG_SPLIT_SIZE) {
+        wsprintfA(line, "  SRBs split      %lu", (ULONG)NvmeDiagGet32(d + NVME_DIAG_SPLIT_SRBS));
+        PpDiagAdd(output, line);
+        wsprintfA(line, "  Split children issued  %lu", (ULONG)NvmeDiagGet32(d + NVME_DIAG_SPLIT_CHILDREN));
+        PpDiagAdd(output, line);
+    }
+    PpTrace("snapshot format leave");
+}
+
+static void PpDiagUnavailable(PP_DIAG_OUTPUT *output, const char *reason)
+{
+    char line[256];
+
+    PpTrace("unavailable result format enter");
+    if (PpDiagCount == 0 && PpVsdReason != NULL)
+        wsprintfA(line, "diagnostics unavailable (ASPI: %s, VSD: %s)", reason, PpVsdReason);
+    else
+        wsprintfA(line, "diagnostics unavailable (%s)", reason);
+    PpDiagAdd(output, line);
+    PpTrace("unavailable result format leave");
+}
+
+static void PpDiagShow(void)
+{
+    int i;
+    BOOL matched = FALSE;
+
+    if (!Pp9x || PpPg.Opened) return;
+    if (PpDiagThread != NULL) {
+        PpDiagAdd(NULL, "Reading NVMe diagnostics...");
+        return;
+    }
+    for (i = 0; i < PpDiagCount; i++) {
+        if (PpSel >= 0 && PpDiagResults[i].Controller == PpSel) {
+            PpDiagShowResult(NULL, &PpDiagResults[i]);
+            matched = TRUE;
+        }
+    }
+    if (!matched && (PpSel >= 0 || PpDiagCount == 0)) {
+        const char *reason = PpDiagCount != 0 ? "no snapshot matched this controller" : PpDiagReason;
+        PpDiagUnavailable(NULL, reason);
+    }
+    for (i = 0; i < PpDiagCount; i++) {
+        if (PpDiagResults[i].Controller < 0) PpDiagShowResult(NULL, &PpDiagResults[i]);
+    }
+}
+#endif
+
 static void PpInitExe(PP_PAGE *pg, int index)
 {
     HWND list = pg->List, edit = pg->Edit;
@@ -1581,6 +2262,10 @@ static void PpExeFill(HWND dlg)
         PpListText(&PpPg.Rows[i], line);
         SendMessageA(PpPg.List, LB_ADDSTRING, 0, (LPARAM)line);
     }
+#ifdef PP_NVME
+    if (Pp9x && PpSel < 0) PpDiagAdd(NULL, "No " PP_PRODUCT " controller was found.");
+    PpDiagShow();
+#endif
     if (sel >= 0 && sel < PpPg.NumRows) SendMessageA(PpPg.List, LB_SETCURSEL, sel, 0);
     (void)dlg;
 }
@@ -1687,16 +2372,49 @@ static BOOL CALLBACK PpExeDialog(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
         PpControl(dlg, "BUTTON", "&Store", BS_DEFPUSHBUTTON | WS_TABSTOP, 0, 166, 222 + PP_EXE_DY, 52, 14, IDC_SAVE);
         PpControl(dlg, "BUTTON", "Close", BS_PUSHBUTTON | WS_TABSTOP, 0, 225, 222 + PP_EXE_DY, 52, 14, IDCANCEL);
         PpPg.Updating = FALSE;
+#ifdef PP_NVME
+        if (Pp9x && SetTimer(dlg, PP_DIAG_TIMER, 150, NULL)) {
+            PpDiagThread = CreateThread(NULL, 0, PpDiagScanThread, NULL, 0, NULL);
+            if (PpDiagThread == NULL) KillTimer(dlg, PP_DIAG_TIMER);
+        }
+#endif
         if (PpCtlCount > 0) {
             SendMessageA(combo, CB_SETCURSEL, 0, 0);
             PpExeSelect(dlg, 0);
         } else {
+#ifdef PP_NVME
+            if (Pp9x) PpExeFill(dlg);
+            else
+#endif
             SendMessageA(PpPg.List, LB_ADDSTRING, 0, (LPARAM)"No " PP_PRODUCT " controller was found.");
             EnableWindow(PpPg.Edit, FALSE);
         }
         return TRUE;
     }
+#ifdef PP_NVME
+    case WM_TIMER:
+        if (wp == PP_DIAG_TIMER && PpDiagThread != NULL) {
+            if (WaitForSingleObject(PpDiagThread, 0) == WAIT_OBJECT_0) {
+                CloseHandle(PpDiagThread);
+                PpDiagThread = NULL;
+                KillTimer(dlg, PP_DIAG_TIMER);
+                if (PpDiagClosing) EndDialog(dlg, 0);
+                else PpExeFill(dlg);
+            }
+            return TRUE;
+        }
+        break;
+    case WM_CLOSE:
+        if (Pp9x) {
+            SendMessageA(dlg, WM_COMMAND, IDCANCEL, 0);
+            return TRUE;
+        }
+        break;
+#endif
     case WM_COMMAND:
+#ifdef PP_NVME
+        if (PpDiagClosing) return TRUE;
+#endif
         switch (LOWORD(wp)) {
         case IDC_CTL:
             if (HIWORD(wp) == CBN_SELCHANGE) {
@@ -1734,7 +2452,18 @@ static BOOL CALLBACK PpExeDialog(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
             if (PpSel >= 0) PpExeSave(dlg);
             break;
         case IDCANCEL:
-            if (PpSel < 0 || PpExeKeep(dlg)) EndDialog(dlg, 0);
+            if (PpSel < 0 || PpExeKeep(dlg)) {
+#ifdef PP_NVME
+                if (PpDiagThread != NULL) {
+                    PpDiagStop = TRUE;
+                    PpDiagClosing = TRUE;
+                    SetDlgItemTextA(dlg, IDC_NOTE, "Waiting for the diagnostics request before closing.");
+                    EnableWindow(GetDlgItem(dlg, IDCANCEL), FALSE);
+                    break;
+                }
+#endif
+                EndDialog(dlg, 0);
+            }
             break;
         }
         return TRUE;
@@ -1767,6 +2496,85 @@ static void PpOut(HANDLE f, const char *s)
 }
 
 #if defined(PP_NVME)
+static UINT PpExeDiag(const char *p)
+{
+    char file[MAX_PATH];
+    char traceFile[MAX_PATH];
+    BOOL quoted;
+    int n = 0, i;
+    PP_DIAG_OUTPUT output;
+
+    Pp9x = (GetVersion() & 0x80000000) != 0;
+    while (*p == ' ' || *p == '\t') p++;
+    quoted = *p == '"';
+    if (quoted) p++;
+    while (*p && (quoted ? *p != '"' : *p != ' ' && *p != '\t')) {
+        if (n == MAX_PATH - 1) return 1;
+        file[n++] = *p++;
+    }
+    if (n == 0) return 1;
+    if (quoted && (*p++ != '"' || (*p && *p != ' ' && *p != '\t'))) return 1;
+    while (*p == ' ' || *p == '\t') p++;
+    file[n] = 0;
+    if (*p) {
+        static const char option[] = "/trace";
+        static const char suffix[] = ".trc";
+
+        for (i = 0; option[i]; i++, p++)
+            if (PpUpper(*p) != PpUpper(option[i])) return 1;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p || n + sizeof(suffix) > sizeof(traceFile)) return 1;
+        memcpy(traceFile, file, n);
+        memcpy(traceFile + n, suffix, sizeof(suffix));
+    } else {
+        traceFile[0] = 0;
+    }
+    if (!Pp9x) {
+        HANDLE notice;
+        // Skip alternate data streams. CREATE_NEW only protects the named stream.
+        for (i = 0; i < n; i++) {
+            if (file[i] == ':' && (i != 1 || PpUpper(file[0]) < 'A' || PpUpper(file[0]) > 'Z'))
+                return 1;
+        }
+        notice = CreateFileA(file, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
+        if (notice != INVALID_HANDLE_VALUE) {
+            if (GetFileType(notice) == FILE_TYPE_DISK) PpOut(notice, "Windows 9x required\r\n");
+            CloseHandle(notice);
+        }
+        return 1;
+    }
+    if (traceFile[0]) {
+        PpTraceFile = CreateFileA(traceFile, GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_ALWAYS, 0, NULL);
+        if (PpTraceFile == INVALID_HANDLE_VALUE) return 1;
+        SetLastError(0);
+        if (SetFilePointer(PpTraceFile, 0, NULL, FILE_END) == INVALID_SET_FILE_POINTER && GetLastError() != 0) {
+            CloseHandle(PpTraceFile);
+            PpTraceFile = INVALID_HANDLE_VALUE;
+            return 1;
+        }
+    }
+    PpFindControllers();
+    output.File = CreateFileA(file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    if (output.File == INVALID_HANDLE_VALUE) {
+        DWORD error = GetLastError();
+        PpTrace("output CreateFile failed GetLastError=%lu", error);
+        return 1;
+    }
+    output.Failed = FALSE;
+    PpDiagScanThread(NULL);
+    if (PpCtlCount == 0) {
+        PpTrace("no-controller result format enter");
+        PpDiagAdd(&output, "No " PP_PRODUCT " controller was found.");
+        PpTrace("no-controller result format leave");
+    }
+    if (PpDiagCount == 0) PpDiagUnavailable(&output, PpDiagReason);
+    for (i = 0; i < PpDiagCount; i++) PpDiagShowResult(&output, &PpDiagResults[i]);
+    PpTrace("output close enter");
+    if (!CloseHandle(output.File)) output.Failed = TRUE;
+    PpTrace("output close leave output failed=%d", output.Failed);
+    return PpDiagCount != 0 && !output.Failed ? 0 : 1;
+}
+
 /* One admin command through NvmeMini: Command[] as given, data of Len
    bytes after the structure, Dir 0 none, 1 to the controller, 2 from it.
    The NVMe status (0 = success) is returned, FFFFh when the driver did
@@ -1993,6 +2801,17 @@ void PpStart(void)
         while (*cl && *cl != ' ') cl++;
     }
     while (*cl == ' ') cl++;
+#if defined(PP_NVME)
+    if (cl[0] == '/' && (cl[1] == 'd' || cl[1] == 'D') &&
+        (cl[2] == 'i' || cl[2] == 'I') && (cl[3] == 'a' || cl[3] == 'A') &&
+        (cl[4] == 'g' || cl[4] == 'G') &&
+        (cl[5] == ' ' || cl[5] == '\t' || cl[5] == 0)) {
+        UINT status = PpExeDiag(cl + 5);
+        /* Process teardown closes the trace file after the last marker is flushed. */
+        PpTrace("ExitProcess enter status=%u", status);
+        ExitProcess(status);
+    }
+#endif
     PpFindControllers();
 #if defined(PP_NVME)
     if ((cl[0] == '/' || cl[0] == '-') && (cl[1] == 'n' || cl[1] == 'N') && (cl[2] == 's' || cl[2] == 'S')) {

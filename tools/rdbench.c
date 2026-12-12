@@ -5,7 +5,7 @@
    Copyright (c) 2026 ages2001
    License: the license of the driver it is part of (LICENSE in the repository root)
 
-   rdbench <disk number> [block KB] [queue depth] [total MB] [r|w|rr] [seconds]
+   rdbench <disk number> [block KB] [queue depth 1-64] [total MB] [r|w|rr] [seconds]
      r  = sequential read (default), rr = random read (block-aligned),
      w  = sequential WRITE (destroys the disk's data; asks first).
    Prints MB/s (10^6 bytes), I/O per second and the CPU time used by the
@@ -35,22 +35,22 @@ int main(int argc, char **argv)
     OVERLAPPED *ov;
     PUCHAR *buf;
     HANDLE *ev;
+    BOOL failed[MAXIMUM_WAIT_OBJECTS];
     GST gst;
     FILETIME a0, k0, u0, a1, k1, u1;
     BOOL haveCpu = FALSE;
     double secs, mbs;
     ULONG errors = 0;
 
-    if (argc < 2) {
-        printf("rdbench <disk number> [block KB] [queue depth] [total MB] [r|w|rr] [seconds]\n");
-        return 1;
-    }
     if (argc > 2) blockKb = strtoul(argv[2], NULL, 0);
     if (argc > 3) qd = strtoul(argv[3], NULL, 0);
     if (argc > 4) totalMb = strtoul(argv[4], NULL, 0);
     if (argc > 5) mode = !strcmp(argv[5], "w") ? 1 : !strcmp(argv[5], "rr") ? 2 : 0;
     if (argc > 6) seconds = strtoul(argv[6], NULL, 0);
-    if (blockKb < 1 || blockKb > 65536 || qd < 1 || qd > 256) { printf("bad arguments\n"); return 1; }
+    if (argc < 2 || blockKb < 1 || blockKb > 65536 || qd < 1 || qd > MAXIMUM_WAIT_OBJECTS) {
+        printf("rdbench <disk number> [block KB] [queue depth 1-64] [total MB] [r|w|rr] [seconds]\n");
+        return 1;
+    }
     sprintf(path, "\\\\.\\PhysicalDrive%s", argv[1]);
     if (mode == 1) {
         char c[8];
@@ -89,8 +89,10 @@ int main(int argc, char **argv)
         memset(&ov[k], 0, sizeof(OVERLAPPED)); \
         ov[k].Offset = (DWORD)off; ov[k].OffsetHigh = (DWORD)(off >> 32); ov[k].hEvent = ev[k]; \
         ResetEvent(ev[k]); \
+        failed[k] = FALSE; \
         if (!(mode == 1 ? WriteFile(h, buf[k], blockKb * 1024, NULL, &ov[k]) \
                         : ReadFile(h, buf[k], blockKb * 1024, NULL, &ov[k])) && GetLastError() != ERROR_IO_PENDING) { \
+            failed[k] = TRUE; \
             errors++; SetEvent(ev[k]); \
         } \
         issued++; \
@@ -103,8 +105,10 @@ int main(int argc, char **argv)
         if (w == WAIT_TIMEOUT) { printf("timeout: %.0f of %.0f done\n", (double)done, (double)issued); break; }
         k = w - WAIT_OBJECT_0;
         if (k >= qd) { printf("wait error %lu\n", GetLastError()); break; }
-        if (!GetOverlappedResult(h, &ov[k], &got, FALSE) || got != blockKb * 1024) errors++;
-        else bytesDone += got;
+        if (!failed[k]) {
+            if (!GetOverlappedResult(h, &ov[k], &got, FALSE) || got != blockKb * 1024) errors++;
+            else bytesDone += got;
+        }
         done++;
         ResetEvent(ev[k]);
         if (seconds) {

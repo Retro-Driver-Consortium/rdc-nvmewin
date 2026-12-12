@@ -19,6 +19,8 @@
  */
 
 #include "vsd_list.h"
+#define NVME_DIAG_PARSE_INLINE
+#include "../../nvmevsd9x.h"
 
 int VsdBytes(VSD_U32 count, int chars, unsigned shift, VSD_U32 *bytes)
 {
@@ -289,4 +291,202 @@ int VsdPlan(VSD_U32 flags, VSD_U32 count, unsigned func, VSD_U32 srbLen)
         return srbLen != 0 ? VSD_P_SRB_NODATA : VSD_P_NODATA;
     }
     return srb ? VSD_P_BUILD : VSD_P_NO_SRB;
+}
+
+unsigned VsdDiagCdb(unsigned char *cdb, int snapshot, unsigned lun)
+{
+    unsigned i;
+
+    for (i = 0; i < 10; i++) cdb[i] = 0;
+    cdb[1] = (unsigned char)((lun & 7) << 5);
+    if (snapshot) {
+        cdb[0] = NVME_DIAG_READ_BUFFER;
+        cdb[1] |= NVME_DIAG_MODE;
+        cdb[2] = NVME_DIAG_BUFFER_ID;
+        cdb[8] = NVME_DIAG_SIZE;
+        return 10;
+    }
+    cdb[0] = NVME_DIAG_INQUIRY;
+    cdb[1] |= 1;
+    cdb[2] = NVME_DIAG_VPD;
+    cdb[4] = NVME_DIAG_ID_SIZE;
+    return 6;
+}
+
+int VsdDiagValid(const unsigned char *data, unsigned bytes, int snapshot)
+{
+    if (snapshot) return NvmeDiagParse9x(data, bytes);
+    return NvmeDiagParseIdentity9x(data, bytes);
+}
+
+void VsdDiagPut32(unsigned char *out, unsigned value)
+{
+    unsigned i;
+
+    for (i = 0; i < 4; i++) out[i] = (unsigned char)(value >> (i * 8));
+}
+
+unsigned VsdDiagFail(NVME_VSD_DIAG_REPLY *reply, unsigned stage, unsigned reason,
+                     unsigned opcode, unsigned detail)
+{
+    unsigned i;
+
+    for (i = 0; i < sizeof(reply->Identity); i++) reply->Identity[i] = 0;
+    for (i = 0; i < sizeof(reply->Snapshot); i++) reply->Snapshot[i] = 0;
+    reply->Identity[NVME_VSD_FAIL_STAGE] = (unsigned char)stage;
+    reply->Identity[NVME_VSD_FAIL_REASON] = (unsigned char)reason;
+    reply->Identity[NVME_VSD_FAIL_OPCODE] = (unsigned char)opcode;
+    VsdDiagPut32(reply->Identity + NVME_VSD_FAIL_DETAIL, detail);
+    return NVME_VSD_DIAG_FAILED;
+}
+
+unsigned VsdDiagResult(NVME_VSD_DIAG_REPLY *reply, int snapshot, unsigned ior,
+                       unsigned srb, unsigned scsi, const unsigned char *sense,
+                       unsigned senseBytes, const unsigned char *data,
+                       unsigned transferred, int sameDisk)
+{
+    unsigned reason;
+    unsigned char *id = reply->Identity;
+
+    /* The DDK's HELPVSD (VSDCO.ASM) says to use the SRB above SCSIPORT.
+     * Our pass-through can complete with the original IOR status still
+     * set. Accept that sentinel here and keep checking IOS errors. */
+    if ((ior > VSD_IORS_SUCCESS_WITH_ECC && ior != VSD_IORS_CMD_IN_PROGRESS) ||
+        srb != VSD_SRB_SUCCESS || scsi)
+        reason = NVME_VSD_FAIL_STATUS;
+    else if (transferred != (snapshot ? NVME_DIAG_SIZE : NVME_DIAG_ID_SIZE))
+        reason = NVME_VSD_FAIL_LENGTH;
+    else if (!VsdDiagValid(data, transferred, snapshot))
+        reason = NVME_VSD_FAIL_PAYLOAD;
+    else if (!sameDisk)
+        reason = NVME_VSD_FAIL_DCB;
+    else
+        return NVME_VSD_DIAG_READY;
+
+    VsdDiagFail(reply, reason == NVME_VSD_FAIL_STATUS ? NVME_VSD_STAGE_COMPLETE :
+                NVME_VSD_STAGE_VALIDATE, reason,
+                snapshot ? NVME_DIAG_READ_BUFFER : NVME_DIAG_INQUIRY, transferred);
+    id[NVME_VSD_FAIL_IOR] = (unsigned char)ior;
+    id[NVME_VSD_FAIL_IOR + 1] = (unsigned char)(ior >> 8);
+    id[NVME_VSD_FAIL_SRB] = (unsigned char)srb;
+    id[NVME_VSD_FAIL_SCSI] = (unsigned char)scsi;
+    if ((srb & VSD_SRB_AUTOSENSE_VALID) && senseBytes >= 14 &&
+        ((sense[0] & 0x7E) == 0x70) && sense[7] >= 6) {
+        id[NVME_VSD_FAIL_KEY] = sense[2] & 0x0F;
+        id[NVME_VSD_FAIL_ASC] = sense[12];
+        id[NVME_VSD_FAIL_ASCQ] = sense[13];
+    }
+    return NVME_VSD_DIAG_FAILED;
+}
+
+int VsdDiagBuffers(VSD_U32 in, VSD_U32 inBytes, VSD_U32 out, VSD_U32 outBytes,
+                   VSD_U32 returned, VSD_U32 overlapped)
+{
+    /* Win32 private/shared user arenas end at the system arena (3 GiB).
+     * Check the byte spans actually written and keep the two outputs apart. */
+    return (inBytes == 0 || (inBytes == NVME_VSD_DIAG_TOKEN_SIZE &&
+            in >= 0x10000UL && in <= 0xC0000000UL - inBytes)) &&
+           overlapped == 0 && outBytes >= sizeof(NVME_VSD_DIAG_REPLY) &&
+           out >= 0x10000UL && out <= 0xC0000000UL - sizeof(NVME_VSD_DIAG_REPLY) &&
+           returned >= 0x10000UL && returned <= 0xBFFFFFFCUL &&
+           (out + sizeof(NVME_VSD_DIAG_REPLY) <= returned || returned + 4 <= out);
+}
+
+int VsdDiagUserPages(const VSD_IO *io, VSD_U32 addr, unsigned bytes, int write)
+{
+    VSD_U32 ptes[2] = { 0, 0 };
+    VSD_U32 page = addr / VSD_PAGE;
+    VSD_U32 count;
+    /* VMM.H P_PRES, P_USER and P_WRITE. */
+    VSD_U32 mask = VSD_PTE_PRESENT | VSD_PTE_USER | (write ? VSD_PTE_WRITE : 0UL);
+    VSD_U32 i;
+
+    if (!bytes || VsdWraps(addr, bytes)) return 0;
+    count = (addr + bytes - 1) / VSD_PAGE - page + 1;
+    if (count > 2 || !io->Pte(io->Ctx, page, count, ptes)) return 0;
+    for (i = 0; i < count; i++) {
+        if ((ptes[i] & mask) != mask) return 0;
+    }
+    return 1;
+}
+
+VSD_U32 VsdDiagNextId(VSD_U32 *sequence)
+{
+    *sequence = (*sequence + 1) & 0xFFFFFFFFUL;
+    if (!*sequence) *sequence = 1;
+    return *sequence;
+}
+
+/* Zero reads an entry; a nonzero generation records it. */
+VSD_U32 VsdDiagClaim(VSD_CLAIM_ENTRY *claims, VSD_U32 dcb, VSD_U32 generation)
+{
+    VSD_CLAIM_ENTRY *entry = 0;
+    unsigned i;
+
+    for (i = 0; i < VSD_DIAG_CLAIMS; i++) {
+        if (claims[i].Dcb == dcb) {
+            if (!generation) return claims[i].Generation;
+            entry = &claims[i];
+            break;
+        }
+        if (!claims[i].Dcb && !entry) entry = &claims[i];
+    }
+    if (!entry || !generation) return 0;
+    entry->Dcb = dcb;
+    entry->Generation = generation;
+    return generation;
+}
+
+void VsdDiagUnclaim(VSD_CLAIM_ENTRY *claims, VSD_U32 dcb)
+{
+    unsigned i;
+
+    for (i = 0; i < VSD_DIAG_CLAIMS; i++) {
+        if (claims[i].Dcb == dcb) {
+            claims[i].Dcb = 0;
+            claims[i].Generation = 0;
+            return;
+        }
+    }
+}
+
+int VsdDiagAcquire(VSD_DIAG_OWNER *owner, VSD_U32 device, VSD_U32 process,
+                   VSD_U32 token, VSD_U32 now)
+{
+    if (owner->Token) return 0;
+    owner->Device = device;
+    owner->Process = process;
+    owner->Token = token;
+    owner->Started = now;
+    return 1;
+}
+
+int VsdDiagOwns(const VSD_DIAG_OWNER *owner, VSD_U32 device, VSD_U32 process)
+{
+    return owner->Token && owner->Device == device && owner->Process == process;
+}
+
+int VsdDiagToken(const VSD_DIAG_OWNER *owner, VSD_U32 device, VSD_U32 process,
+                 VSD_U32 token)
+{
+    return VsdDiagOwns(owner, device, process) && owner->Token == token;
+}
+
+int VsdDiagExpired(const VSD_DIAG_OWNER *owner, VSD_U32 now)
+{
+    return owner->Token && ((now - owner->Started) & 0xFFFFFFFFUL) >= VSD_DIAG_LEASE_TICKS;
+}
+
+int VsdDiagIoComplete(int *state)
+{
+    if (*state == VSD_DIAG_IO_ABANDONED) return 1;
+    *state = VSD_DIAG_IO_DONE;
+    return 0;
+}
+
+int VsdDiagIoAbandon(int *state)
+{
+    if (*state == VSD_DIAG_IO_DONE) return 1;
+    *state = VSD_DIAG_IO_ABANDONED;
+    return 0;
 }

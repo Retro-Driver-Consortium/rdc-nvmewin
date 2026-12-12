@@ -27,6 +27,9 @@ VOID  ScsiPortWriteRegisterUlong(PULONG Register, ULONG Value);
 #define MSIXCORE_TYPES_ONLY
 #include "msixcore.h"                   // MSI-X / MSI (MPL-2.0, from msi4nt)
 #undef MSIXCORE_TYPES_ONLY
+#if (_WIN32_WINNT >= 0x500) && !defined(NVMEWIN_W9X)
+#include "irqcaptinfo.h"
+#endif
 
 //#define NVMEWIN_DBG
 // extra spammy logging for NVMe commands
@@ -240,7 +243,32 @@ typedef struct _NVME_SRB_EXTENSION {
     BOOLEAN HpMutates;             // a submitted command can change this namespace
     BOOLEAN HpSuperseded;          // later media changes make this write unsafe to replay
     BOOLEAN HpReplayWrite;         // keep a resubmitted NVMe WRITE a WRITE
+#ifdef NVMEWIN_W9X
+    ULONG SplitBytes;              // total bytes in the READ/WRITE CDB
+    ULONG SplitNextOffset;         // next byte to submit in serial bounce mode
+    ULONG SplitChildBytes;
+    USHORT SplitChildCount;        // total children for this submission
+    USHORT SplitOutstanding;
+    USHORT SplitFirstError;        // first failing NVMe completion status
+    BOOLEAN HpRetired;             // old submission retired before replay
+    BOOLEAN SplitRead;             // copy successful reads from staging
+    BOOLEAN SplitCounted;          // admission counted across internal replay
+#endif
 } NVME_SRB_EXTENSION, *PNVME_SRB_EXTENSION;
+
+#ifdef NVMEWIN_W9X
+// Bit 13 is reserved for admin kinds on the admin queue only.
+#define NVME_SPLIT_CID_BASE CID_KIND_MASK
+#define NVME_SPLIT_FLUSH_CID (NVME_SPLIT_CID_BASE | NVME_MAX_QUEUE_SIZE)
+
+typedef struct _NVME_SPLIT_CHILD9X {
+    PSCSI_REQUEST_BLOCK Srb;
+    ULONG Offset;
+    ULONG Bytes;
+    UCHAR PrpPage;
+    UCHAR MetaPage;
+} NVME_SPLIT_CHILD9X, *PNVME_SPLIT_CHILD9X;
+#endif
 
 //
 // Admin command kinds (CID bit 13). SRB-carrying admin commands use
@@ -301,6 +329,10 @@ typedef struct _NVME_LUN {
 #define NVMEWIN_INFO_TRIM_MODE           0x00000008  // writes of the TRIM pattern become deallocates
 #define NVMEWIN_INFO_APST                0x00000010  // autonomous power state transitions on
 #define NVMEWIN_INFO_HMB                 0x00000020  // host memory buffer given to the controller
+#ifdef NVMEWIN_W9X
+#define NVMEWIN_INFO_POLL_WHY_SHIFT      8           // bits 8–10: enum NvmePollWhy
+#define NVMEWIN_INFO_POLL_WHY_MASK       0x00000700
+#endif
 
 //
 // TRIM_STATUS: in the address of a namespace, out whether its pattern
@@ -322,25 +354,9 @@ typedef struct _NVMEWIN_TRIM_STATUS {
 #define NVMEWIN_TRIM_STATUS_CAN_TRIM     0x02    // its pattern writes become deallocates
 #define NVMEWIN_TRIM_STATUS_MODE_ON      0x04
 
-typedef struct _NVMEWIN_INFO {
-    ULONG Version;                                  // NVMEWIN_DRIVER_VERSION
-    ULONG NvmeVersion;                              // controller VS register
-    ULONG Flags;                                    // NVMEWIN_INFO_xxx
-    ULONG LunCount;
-    ULONG PowerState;                               // current NVMe power state
-    ULONG MaxTransfer;                              // bytes
-    ULONG QueueDepthMax;
-    ULONG InterruptCount;
-    ULONG NamespaceId[NVMEWIN_INFO_LUNS];            // the first eight
-    ULONG BlockSize[NVMEWIN_INFO_LUNS];
-    ULONGLONG SizeInBlocks[NVMEWIN_INFO_LUNS];
-    // 3.3: only when the buffer has room for them
-    ULONG IoQueues;                                 // I/O queue pairs in use
-    ULONG IoQueueEntries;                           // entries per queue
-} NVMEWIN_INFO, *PNVMEWIN_INFO;
-#define NVMEWIN_INFO_SIZE_V1             ((ULONG)FIELD_OFFSET(NVMEWIN_INFO, IoQueues))
+#include "nvmeinfo.h"
 
-#define NVMEWIN_DRIVER_VERSION   0x03050000  // 3.5
+#define NVMEWIN_DRIVER_VERSION   0x03060000  // 3.6
 
 // Intel VMD: NVMe controllers taken per VMD
 #define NVMEWIN_VMD_MAX_CHILDREN         8
@@ -501,6 +517,7 @@ typedef struct _HW_DEVICE_EXTENSION {
 #ifdef NVMEWIN_W9X
     BOOLEAN HpPciViaPorts;
     BOOLEAN HpPciWriteRefused;
+    UCHAR PollWhy;
 #else
     ULONG HpPciConfig[1024];
 #endif
@@ -611,9 +628,28 @@ typedef struct _HW_DEVICE_EXTENSION {
     BOOLEAN IdentityHeld;                           // Prev* hold the identity a recovery still has to match
     ULONG PrevLunCount;
     NVME_LUN PrevLuns[NVMEWIN_MAX_LUNS];             // original LUN positions, including holes
+#ifdef NVMEWIN_W9X
+    NVME_SRB_SIZES9X SrbSizes;
+    NVME_SPLIT_STATS9X SplitStats;
+    ULONG PortTransferBytes;
+    BOOLEAN SplitEnabled;
+    PSCSI_REQUEST_BLOCK SplitActiveSrb;
+    PUCHAR SplitBuffer;           // uncached staging for a complete split batch
+    NVME_SPLIT_CHILD9X SplitChildren[NVME_MAX_QUEUE_SIZE];
+    ULONG Bar0RestoreWhy;
+#endif
     MSIX_STATE Msi;                                 // MSI-X / MSI on the vector ScsiPort connected
+#if !defined(NVMEWIN_W9X)
+    BOOLEAN MsiIntMasked;                           /* TRUE after NvmeIntMask, FALSE after NvmeIntUnmask(1) */
+    ULONG MsiEntries;
+    ULONG MsiLastEntries;
+    ULONG MsiElapsed;
+#endif
     ULONG MsiLineVector;                            // NT 4.0: the line's vector and IRQL (HalGetInterruptVector)
     ULONG MsiLineIrql;
+#if !defined(NVMEWIN_W9X)
+    ULONG_PTR MsiLineAffinity;
+#endif
 } HW_DEVICE_EXTENSION, *PHW_DEVICE_EXTENSION;
 
 // nvmevmd.c
@@ -677,6 +713,7 @@ VOID PciResetProbe(VOID);
 #endif
 #ifdef NVMEWIN_W9X
 BOOLEAN NvmeProbeRecoveryPci(IN PHW_DEVICE_EXTENSION DevExt);
+USHORT NvmeClearIntxViaPorts9x(IN PHW_DEVICE_EXTENSION DevExt);
 #define NVME_RECOVERY_PCI(DevExt) (!(DevExt)->RemapNoConfig && \
                                   ((DevExt)->VmdChildCfg != NULL || (DevExt)->HpPciViaPorts))
 #else
@@ -718,6 +755,16 @@ USHORT NvmeBuildAdminCommandId(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_
 VOID NvmeSetSenseFromStatus(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb, IN USHORT Status);
 VOID ScsiSetSense(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb, IN UCHAR SenseKey, IN UCHAR Asc, IN UCHAR Ascq);
 BOOLEAN ScsiGetLbaCount(IN PSCSI_REQUEST_BLOCK Srb, OUT PULONGLONG Lba, OUT PULONG Count, OUT PBOOLEAN IsWrite, OUT PBOOLEAN Fua);
+#ifdef NVMEWIN_W9X
+ULONG NvmePortTransferLimit9x(IN PHW_DEVICE_EXTENSION DevExt);
+int NvmeSubmitSplit9x(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb,
+                     IN ULONGLONG Lba, IN ULONG Blocks, IN BOOLEAN IsWrite, IN BOOLEAN Fua,
+                     IN BOOLEAN Ordered);
+BOOLEAN NvmeSubmitBounceChild9x(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb,
+                               IN PNVME_SPLIT_CHILD9X Child);
+VOID NvmeSubmitSplitAfterFlush9x(IN PHW_DEVICE_EXTENSION DevExt);
+VOID NvmeRetireSplit9x(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb);
+#endif
 BOOLEAN NvmeSubmitIoCommand(IN PHW_DEVICE_EXTENSION DevExt, IN PNVME_COMMAND Cmd);
 BOOLEAN NvmeSubmitAdminCommand(IN PHW_DEVICE_EXTENSION DevExt, IN PNVME_COMMAND Cmd);
 BOOLEAN NvmeProcessAdminCompletion(IN PHW_DEVICE_EXTENSION DevExt);
@@ -727,9 +774,19 @@ VOID NvmeSetupHmb(IN PHW_DEVICE_EXTENSION DevExt);
 BOOLEAN NvmeEnableHmb(IN PHW_DEVICE_EXTENSION DevExt);
 VOID NvmeFullPower(IN PHW_DEVICE_EXTENSION DevExt);
 VOID NvmeHookDeviceControl(IN PVOID DriverObject);   // nvmepdo.c (2000/XP)
-VOID NvmeHookPnp(IN PVOID DriverObject);             // nvmepdo.c (2000/XP)
+VOID NvmeHookPnp(IN PVOID DriverObject, IN PVOID RegistryPath);             // nvmepdo.c (2000/XP)
 VOID NvmeDescribePciBuses(VOID);                     // nvmepdo.c (2000/XP)
-BOOLEAN NvmeIrqCaptTake(OUT PULONG Vector, OUT PULONG Irql);   // nvmepdo.c (2000/XP)
+#if !defined(NVMEWIN_W9X)
+#if (_WIN32_WINNT >= 0x500)
+BOOLEAN NvmeIrqCaptTake(ULONG Bus, ULONG Slot, OUT PIRQCAPT_INFO Info);
+BOOLEAN NvmeIrqCaptIsa(ULONG Bus, ULONG Slot);
+BOOLEAN NvmeOwnLineShared(const IRQCAPT_INFO *Info);
+ULONG NvmeCurrentCpu(VOID);                       // nvmepdo.c (2000/XP)
+#endif
+BOOLEAN NvmeMsiResync(IN PHW_DEVICE_EXTENSION DevExt);
+VOID NvmeMsiArmHeld(IN PHW_DEVICE_EXTENSION DevExt);
+VOID NvmeMsiEnable(IN PHW_DEVICE_EXTENSION DevExt);
+#endif
 VOID NvmeIntMask(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Mask);     // INTMS, not with MSI-X
 VOID NvmeIntUnmask(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Mask);   // INTMC, not with MSI-X
 BOOLEAN NvmeSanitizeController(IN PHW_DEVICE_EXTENSION DevExt);
@@ -772,6 +829,9 @@ BOOLEAN HandleSmartReadAttribs(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_
 BOOLEAN HandleSmartEnableDisable(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb, IN PSRB_IO_CONTROL srbControl, IN BOOLEAN Enable);
 BOOLEAN HandleSmartReturnStatus(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb, IN PSRB_IO_CONTROL srbControl);
 BOOLEAN ScsiHandleInquiry(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb);
+#ifdef NVMEWIN_W9X
+BOOLEAN ScsiDiagnostic9x(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb);
+#endif
 BOOLEAN ScsiHandleReadCapacity(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb);
 BOOLEAN ScsiHandleReadCapacity16(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb);
 BOOLEAN ScsiHandleReadWrite(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb);

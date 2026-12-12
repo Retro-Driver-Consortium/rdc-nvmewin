@@ -2,12 +2,12 @@
 <#
 check-vsd.ps1 <NVMEWVSD.VXD> [-Qemu] - the gate over NVMEWVSD.VXD (xHCI98s design record
 30 section 6.4), run by src\9X\vsd\build.cmd after every link.
-The release image is staged under releases\rdc-nvmewin-3.4\9X.
+The release image is staged under releases\rdc-nvmewin-<version>\WIN9X.
 
   - an LE image whose one entry point is the DDB named "NVMEWVSD";
   - every VxD service it calls (an "int 20h" followed by the service's dword
     in its code object) a row of vsd-services.allow, and every row called;
-  - the stamp "NVMEWVSD.VXD <version>" at src\nvmever.h's NVMENT_VER_STR;
+  - the stamp "NVMEWVSD.VXD <version>" at src\nvmever.h's NVMEWIN_VER_STR;
   - the claim's string "nvmewin", and neither "stor98" nor "nvme2k";
   - in the release image (no -Qemu), no write to port 0E9h: neither
     "out 0E9h, al" (E6 E9) nor "mov dx, 0E9h" (66 BA E9 00 / BA E9 00 00 00).
@@ -235,9 +235,9 @@ foreach ($k in $allow.Keys) { if (-not $seen.ContainsKey($k)) { Bad ('vsd-servic
 # The stamp.
 $ver = ''
 foreach ($l in (Get-Content -LiteralPath (Join-Path $repo 'src\nvmever.h'))) {
-    if ($l -match '^#define\s+NVMENT_VER_STR\s+"([^"]+)"') { $ver = $Matches[1] }
+    if ($l -match '^#define\s+NVMEWIN_VER_STR\s+"([^"]+)"') { $ver = $Matches[1] }
 }
-if ($ver -eq '') { Bad 'no NVMENT_VER_STR in src\nvmever.h' }
+if ($ver -eq '') { Bad 'no NVMEWIN_VER_STR in src\nvmever.h' }
 # In what the loader maps, not anywhere in the file.
 $found = $false
 foreach ($o in $mem.Keys) {

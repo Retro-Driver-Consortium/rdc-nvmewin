@@ -68,3 +68,5 @@ releases/rdc-nvmewin-3.3/** -text !eol
 
 # Keep the NT floppy tag byte-identical to its 3.3 source.
 releases/rdc-nvmewin-3.4/NT/floppy/disk1 -text !eol
+releases/rdc-nvmewin-3.5/NT/floppy/disk1 -text !eol
+releases/rdc-nvmewin-3.6/NT/floppy/disk1 -text !eol

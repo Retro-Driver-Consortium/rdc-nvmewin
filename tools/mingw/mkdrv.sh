@@ -17,7 +17,7 @@ SRC="nvmemain.c nvmecmd.c nvmecpl.c nvmesatl.c nvmeutil.c nvmevmd.c"
 case $T in
   nt) DEF="-D_WIN32_WINNT=0x0400"; NAME=nvmewin-nt.sys; MARCH=-march=i486
       L="-Wl,--subsystem,native:3.50 -Wl,--major-os-version,4 -Wl,--minor-os-version,0 -Wl,--export-all-symbols -Wl,--section-alignment,0x1000"; CH=0x10e;;
-  9x) DEF="-DNVMEWIN_W9X -D_WIN32_WINNT=0x0400"; NAME=nvmew9x.mpd; MARCH=-march=i486
+  9x) DEF="-DNVMEWIN_W9X -D_WIN32_WINNT=0x0400"; NAME=nvmewin.mpd; MARCH=-march=i486
       L="-Wl,--subsystem,native:4.00 -Wl,--major-os-version,4 -Wl,--minor-os-version,0 -Wl,--section-alignment,0x200 -Wl,--kill-at x.def"; CH=0x106;;
   2k) DEF="-D_WIN32_WINNT=0x0500"; NAME=nvmewin-2k.sys; MARCH=-march=i586; SRC="$SRC nvmepdo.c"
       L="-Wl,--subsystem,native:5.00 -Wl,--major-os-version,5 -Wl,--minor-os-version,0 -Wl,--export-all-symbols -Wl,--section-alignment,0x1000"; CH=0x122;;

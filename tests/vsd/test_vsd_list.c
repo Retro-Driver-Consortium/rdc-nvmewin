@@ -22,6 +22,7 @@
 
 #include <string.h>
 #include "vsd_list.h"
+#include "../../src/nvmevsd9x.h"
 #include "test_harness.h"
 
 #define FAKE_BASE   0x80000UL       /* first linear page of the fake table */
@@ -379,20 +380,21 @@ static void test_srb(void)
 
 static void test_claim(void)
 {
-    static const unsigned char s1[8] = { 'n', 'v', 'm', 'e', 'w', '9', 'x', 0 };
-    static const unsigned char s2[8] = { 'N', 'V', 'M', 'E', 'W', '9', 'X', ' ' };
-    static const unsigned char s3[8] = { 'n', 'v', 'm', 'e', 'w', '9', 0, 0 };
+    static const unsigned char s1[8] = { 'n', 'v', 'm', 'e', 'w', 'i', 'n', 0 };
+    static const unsigned char s2[8] = { 'N', 'V', 'M', 'E', 'W', 'I', 'N', ' ' };
+    static const unsigned char s3[8] = { 'n', 'v', 'm', 'e', 'w', 'i', 0, 0 };
     static const unsigned char s4[8] = { 'n', 'v', 'm', 'e', '2', 'k', 0, 0 };
     static const unsigned char s5[8] = { 's', 't', 'o', 'r', '9', '8', 0, 0 };
-    static const unsigned char s6[8] = { 'n', 'v', 'm', 'e', 'w', '9', 'x', 'y' };
+    static const unsigned char s6[8] = { 'n', 'v', 'm', 'e', 'w', 'i', 'n', 'x' };
     static const unsigned char old[8] = { 'n', 'v', 'm', 'e', 'n', 't', '9', 'x' };
+    static const unsigned char old9x[8] = { 'n', 'v', 'm', 'e', 'w', '9', 'x', 0 };
 
     CHECK(VsdClaimTest(s1, 0, VSD_DMD_PHYS_SGD, 0x80000UL) == VSD_CLAIM,
           "nvmewin claimed");
     CHECK(VsdClaimTest(s2, 0, VSD_DMD_PHYS_SGD, VSD_MAX_XFER) == VSD_CLAIM,
           "NVMEWIN claimed, at 2 MiB");
     CHECK(VsdClaimTest(s3, 0, VSD_DMD_PHYS_SGD, 0x80000UL) == VSD_C_PORT,
-          "nvmew9 not claimed");
+          "nvmewi not claimed");
     CHECK(VsdClaimTest(s4, 0, VSD_DMD_PHYS_SGD, 0x80000UL) == VSD_C_PORT,
           "nvme2k not claimed");
     CHECK(VsdClaimTest(s5, 0, VSD_DMD_PHYS_SGD, 0x80000UL) == VSD_C_PORT,
@@ -401,6 +403,8 @@ static void test_claim(void)
           "a port with the same prefix is not claimed");
     CHECK(VsdClaimTest(old, 0, VSD_DMD_PHYS_SGD, 0x80000UL) == VSD_C_PORT,
           "the predecessor miniport is not claimed");
+    CHECK(VsdClaimTest(old9x, 0, VSD_DMD_PHYS_SGD, 0x80000UL) == VSD_C_PORT,
+          "the old nvmew9x miniport is not claimed");
     CHECK(VsdClaimTest(s1, VSD_DCB_DEV_LOGICAL, VSD_DMD_PHYS_SGD, 0x80000UL) ==
           VSD_C_LOGICAL, "a logical DCB not claimed");
     CHECK(VsdClaimTest(s1, VSD_DCB_DEV_RMM, VSD_DMD_PHYS_SGD, 0x80000UL) ==
@@ -516,6 +520,190 @@ static void test_unaligned(void)
     }
 }
 
+static void test_diag(void)
+{
+    const unsigned char inquiry[10] = { 0x12, 0x61, 0xC9, 0, 16, 0, 0, 0, 0, 0 };
+    const unsigned char read[10] = { 0x3C, 0x62, 0x53, 0, 0, 0, 0, 0, 60, 0 };
+    unsigned char cdb[10];
+    unsigned char identity[NVME_DIAG_ID_SIZE];
+    unsigned char snapshot[NVME_DIAG_SIZE] = { 0 };
+    unsigned n;
+    VSD_U32 size = sizeof(NVME_VSD_DIAG_REPLY);
+
+    memset(cdb, 0xFF, sizeof(cdb));
+    n = VsdDiagCdb(cdb, 0, 3);
+    CHECK(n == 6 && memcmp(cdb, inquiry, sizeof(cdb)) == 0, "fixed C9h INQUIRY CDB");
+    CHECK(NvmeDiagLength9x(cdb, n, 1, 1, sizeof(identity), sizeof(identity)) == sizeof(identity),
+          "miniport accepts the VSD identity command");
+    memset(cdb, 0xFF, sizeof(cdb));
+    n = VsdDiagCdb(cdb, 1, 3);
+    CHECK(n == 10 && memcmp(cdb, read, sizeof(cdb)) == 0, "fixed mode 02h buffer 53h READ BUFFER CDB");
+    CHECK(NvmeDiagLength9x(cdb, n, 1, 1, sizeof(snapshot), sizeof(snapshot)) == sizeof(snapshot),
+          "miniport accepts the VSD snapshot command");
+
+    NvmeDiagIdentity9x(identity, 1, 2 | (3 << 5));
+    CHECK(VsdDiagValid(identity, sizeof(identity), 0), "valid identity");
+    CHECK(!VsdDiagValid(identity, sizeof(identity) - 1, 0), "short identity");
+    identity[14] = 32;
+    CHECK(!VsdDiagValid(identity, sizeof(identity), 0), "invalid identity PCI device");
+
+    NvmeDiagSignature9x(snapshot);
+    NvmeDiagPut32(snapshot + 8, NVME_DIAG_VERSION);
+    NvmeDiagPut32(snapshot + 12, NVME_DIAG_SIZE);
+    NvmeDiagPut32(snapshot + NVME_DIAG_END, NVME_DIAG_END_MARKER);
+    CHECK(VsdDiagValid(snapshot, sizeof(snapshot), 1), "valid snapshot");
+    {
+        NVME_VSD_DIAG_REPLY reply;
+
+        CHECK(VsdDiagResult(&reply, 1, 0x12, 0x01, 0, 0, 0, snapshot, sizeof(snapshot), 1) ==
+              NVME_VSD_DIAG_READY, "pass-through completes with a valid READ BUFFER reply");
+    }
+    CHECK(!VsdDiagValid(snapshot, sizeof(snapshot) - 1, 1), "short snapshot");
+    snapshot[NVME_DIAG_END] = 0;
+    CHECK(!VsdDiagValid(snapshot, sizeof(snapshot), 1), "incomplete snapshot");
+
+    CHECK(size == 81, "IOCTL reply wire size");
+    CHECK(VsdDiagBuffers(0, 0, 0x10000, size, 0x10000 + size, 0), "exact adjacent output spans");
+    CHECK(VsdDiagBuffers(0, 0, 0xC0000000UL - size, size, 0x20000, 0), "last user output byte");
+    CHECK(VsdDiagBuffers(0x30000, 4, 0x10000, size, 0x20000, 0), "fixed token input");
+    CHECK(!VsdDiagBuffers(0x30000, 1, 0x10000, size, 0x20000, 0), "reject short token");
+    CHECK(!VsdDiagBuffers(0xBFFFFFFDUL, 4, 0x10000, size, 0x20000, 0), "reject token across system arena");
+    CHECK(!VsdDiagBuffers(0, 0, 0x10000, size, 0x20000, 1), "reject overlapped IOCTL");
+    CHECK(!VsdDiagBuffers(0, 0, 0x10000, size - 1, 0x20000, 0), "reject short output");
+    CHECK(!VsdDiagBuffers(0, 0, 0, size, 0x20000, 0), "reject null output");
+    CHECK(!VsdDiagBuffers(0, 0, 0x10000, size, 0, 0), "reject null returned length");
+    CHECK(!VsdDiagBuffers(0, 0, 0x10000, size, 0x10000 + size - 1, 0), "reject overlapping outputs");
+    CHECK(!VsdDiagBuffers(0, 0, 0xC0000001UL - size, size, 0x20000, 0), "reject system arena output");
+    CHECK(!VsdDiagBuffers(0, 0, 0x10000, size, 0xFFFFFFFFUL, 0), "reject wrapped returned length");
+
+    pte[0] = pte[1] = 7;
+    CHECK(VsdDiagUserPages(&io, lin(0, 4094), (unsigned)size, 1), "both output pages writable");
+    pte[1] = 5;
+    CHECK(!VsdDiagUserPages(&io, lin(0, 4094), 4, 1), "reject read-only second output page");
+    CHECK(VsdDiagUserPages(&io, lin(0, 4094), 4, 0), "allow read-only token page");
+    pte[1] = 3;
+    CHECK(!VsdDiagUserPages(&io, lin(0, 4094), 4, 1), "reject supervisor-only page");
+    pte[1] = 6;
+    CHECK(!VsdDiagUserPages(&io, lin(0, 4094), 4, 1), "reject absent second page");
+    pteFail = 1;
+    CHECK(!VsdDiagUserPages(&io, lin(0, 0), 4, 1), "reject failed page-table read");
+    pteFail = 0;
+}
+
+static void test_diag_failures(void)
+{
+    NVME_VSD_DIAG_REPLY reply;
+    unsigned char identity[NVME_DIAG_ID_SIZE];
+    unsigned char emptyIdentity[NVME_DIAG_ID_SIZE] = { 0 };
+    unsigned char sense[18] = { 0x70, 0, 0xE5, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0x24, 0x01 };
+    unsigned char *id = reply.Identity;
+
+    CHECK(sizeof(reply) == 81, "unchanged diagnostic wire size");
+    CHECK(VsdPlan(VSD_IORF_SRB_VALID, NVME_DIAG_ID_SIZE, 0x0F, NVME_DIAG_ID_SIZE) ==
+          VSD_P_BUILD, "pass-through INQUIRY still gets a physical list");
+    memset(&reply, 0xA5, sizeof(reply));
+    CHECK(VsdDiagFail(&reply, NVME_VSD_STAGE_SUBMIT, NVME_VSD_FAIL_ALLOC,
+                      NVME_DIAG_READ_BUFFER, 0x1234) == NVME_VSD_DIAG_FAILED,
+          "second allocation failure");
+    CHECK(id[0] == NVME_VSD_STAGE_SUBMIT && id[1] == NVME_DIAG_READ_BUFFER &&
+          id[9] == NVME_VSD_FAIL_ALLOC && id[10] == 0x34 && id[11] == 0x12,
+          "allocation stage, opcode and little-endian ISP result");
+    CHECK(id[2] == 0 && id[4] == 0 && id[5] == 0 && id[6] == 0 && id[15] == 0 &&
+          reply.Snapshot[0] == 0 && reply.Snapshot[NVME_DIAG_SIZE - 1] == 0,
+          "unavailable completion fields and reserved bytes are zero");
+
+    CHECK(VsdDiagResult(&reply, 0, 0x1216, 0x84, 2, sense, sizeof(sense),
+                        0, 0, 1) == NVME_VSD_DIAG_FAILED, "failed INQUIRY completion");
+    CHECK(id[0] == NVME_VSD_STAGE_COMPLETE && id[1] == NVME_DIAG_INQUIRY &&
+          id[2] == 0x16 && id[3] == 0x12 && id[4] == 0x84 && id[5] == 2 &&
+          id[6] == 5 && id[7] == 0x24 && id[8] == 0x01 && id[9] == NVME_VSD_FAIL_STATUS,
+          "retain full raw statuses and decode autosense");
+
+    VsdDiagResult(&reply, 1, 0, 4, 2, sense, sizeof(sense), 0, 0, 1);
+    CHECK(id[1] == NVME_DIAG_READ_BUFFER && id[6] == 0 && id[7] == 0 && id[8] == 0,
+          "ignore sense without autosense-valid");
+    VsdDiagResult(&reply, 1, 0, 0x84, 2, sense, 13, 0, 0, 1);
+    CHECK(id[6] == 0 && id[7] == 0 && id[8] == 0, "ignore truncated sense");
+
+    VsdDiagResult(&reply, 1, 0, 1, 0, 0, 0, 0, 59, 1);
+    CHECK(id[0] == NVME_VSD_STAGE_VALIDATE && id[9] == NVME_VSD_FAIL_LENGTH &&
+          id[10] == 59, "report short READ BUFFER before parsing");
+    memset(identity, 0, sizeof(identity));
+    VsdDiagResult(&reply, 0, 0, 1, 0, 0, 0, identity, sizeof(identity), 1);
+    CHECK(id[9] == NVME_VSD_FAIL_PAYLOAD, "reject malformed identity");
+    NvmeDiagIdentity9x(identity, 1, 2);
+    VsdDiagResult(&reply, 0, 0, 1, 0, 0, 0, identity, sizeof(identity), 0);
+    CHECK(id[9] == NVME_VSD_FAIL_DCB, "reject a changed claim generation");
+    CHECK(VsdDiagResult(&reply, 0, 2, 1, 0, 0, 0, identity, sizeof(identity), 1) ==
+          NVME_VSD_DIAG_READY, "IOS success with ECC remains a success");
+    CHECK(VsdDiagResult(&reply, 0, 0x12, 0x01, 0, 0, 0, identity, 0x10, 1) ==
+          NVME_VSD_DIAG_READY, "Me pass-through status with the full 16-byte C9 reply");
+    CHECK(VsdDiagResult(&reply, 0, 0x12, 0x01, 0, 0, 0, emptyIdentity, 0x10, 1) ==
+          NVME_VSD_DIAG_FAILED && id[0] == NVME_VSD_STAGE_VALIDATE &&
+          id[9] == NVME_VSD_FAIL_PAYLOAD && id[2] == 0x12 && id[10] == 0x10,
+          "same Me completion with a missing C9 payload reaches validation");
+    CHECK(VsdDiagResult(&reply, 1, 0x12, 0x01, 0, 0, 0, identity, 0x10, 1) ==
+          NVME_VSD_DIAG_FAILED && id[9] == NVME_VSD_FAIL_LENGTH && id[10] == 0x10,
+          "16 bytes is short for READ BUFFER");
+    CHECK(VsdDiagResult(&reply, 0, 0x12, 0x01, 0, 0, 0, identity, 0x0F, 1) ==
+          NVME_VSD_DIAG_FAILED && id[9] == NVME_VSD_FAIL_LENGTH && id[10] == 0x0F,
+          "15 bytes is short for INQUIRY");
+    CHECK(VsdDiagResult(&reply, 0, 0x12, 0x01, 0, 0, 0, identity, 0x10, 0) ==
+          NVME_VSD_DIAG_FAILED && id[9] == NVME_VSD_FAIL_DCB,
+          "pass-through success still needs the same claim generation");
+    CHECK(VsdDiagResult(&reply, 0, 0x16, 0x01, 0, 0, 0, identity, 0x10, 1) ==
+          NVME_VSD_DIAG_FAILED && id[9] == NVME_VSD_FAIL_STATUS,
+          "real IOS error overrides SRB success");
+    CHECK(VsdDiagResult(&reply, 0, 0x12, 0, 0, 0, 0, identity, 0x10, 1) ==
+          NVME_VSD_DIAG_FAILED && id[9] == NVME_VSD_FAIL_STATUS,
+          "pending SRB cannot complete successfully");
+    CHECK(VsdDiagResult(&reply, 0, 0x12, 0x01, 2, 0, 0, identity, 0x10, 1) ==
+          NVME_VSD_DIAG_FAILED && id[9] == NVME_VSD_FAIL_STATUS,
+          "SCSI CHECK CONDITION cannot complete successfully");
+}
+
+static void test_diag_transaction(void)
+{
+    static VSD_CLAIM_ENTRY claims[VSD_DIAG_CLAIMS];
+    VSD_DIAG_OWNER owner = { 0, 0, 0, 0 };
+    VSD_U32 sequence = 0;
+    VSD_U32 first = VsdDiagNextId(&sequence);
+    VSD_U32 second = VsdDiagNextId(&sequence);
+    VSD_U32 started = 0xFFFFFFFCUL;
+    int oldIo = VSD_DIAG_IO_PENDING;
+    int newIo = VSD_DIAG_IO_PENDING;
+
+    CHECK(VsdDiagClaim(claims, 0x1000, first) == first, "track first claimed DCB");
+    CHECK(VsdDiagClaim(claims, 0x2000, second) == second, "track another claimed DCB");
+    CHECK(VsdDiagClaim(claims, 0x1000, 0) == first, "identity and snapshot see same claim");
+    VsdDiagUnclaim(claims, 0x1000);
+    CHECK(!VsdDiagClaim(claims, 0x1000, 0), "unconfigured DCB invalidates captured generation");
+    CHECK(VsdDiagClaim(claims, 0x1000, VsdDiagNextId(&sequence)) != first, "reused DCB gets new generation");
+    CHECK(VsdDiagClaim(claims, 0x2000, 0) == second, "unrelated generation survives removal");
+
+    CHECK(VsdDiagAcquire(&owner, 1, 2, first, started), "START takes empty slot");
+    CHECK(!VsdDiagAcquire(&owner, 1, 2, second, started), "duplicate START from same handle is busy");
+    CHECK(!VsdDiagAcquire(&owner, 3, 2, second, started), "second handle cannot take pending slot");
+    CHECK(VsdDiagToken(&owner, 1, 2, first), "POLL and CANCEL accept owner's token");
+    CHECK(!VsdDiagOwns(&owner, 1, 3), "close for another process does not own slot");
+    CHECK(!VsdDiagToken(&owner, 3, 2, first), "token cannot be used on another handle");
+    CHECK(!VsdDiagToken(&owner, 1, 2, second), "owner must present the current token");
+    CHECK(!VsdDiagExpired(&owner, 3), "lease survives tick wrap before deadline");
+    CHECK(VsdDiagExpired(&owner, 4), "lease expires at bounded age across wrap");
+    CHECK(!VsdDiagIoAbandon(&oldIo) && oldIo == VSD_DIAG_IO_ABANDONED, "timeout defers freeing pending IOP");
+    owner.Token = 0;
+    CHECK(VsdDiagAcquire(&owner, 1, 2, second, 4), "slot can restart while old IOP is outstanding");
+    CHECK(!VsdDiagToken(&owner, 1, 2, first), "old token cannot affect replacement");
+    CHECK(VsdDiagIoComplete(&oldIo), "late completion frees abandoned IOP");
+    CHECK(newIo == VSD_DIAG_IO_PENDING && VsdDiagToken(&owner, 1, 2, second), "late completion leaves new request alone");
+    CHECK(!VsdDiagIoComplete(&newIo) && newIo == VSD_DIAG_IO_DONE, "normal completion holds result");
+    CHECK(!VsdDiagAcquire(&owner, 3, 2, first, 5), "second START cannot reap completed result");
+    CHECK(VsdDiagIoAbandon(&newIo), "close after completion frees immediately");
+
+    sequence = 0xFFFFFFFFUL;
+    CHECK(VsdDiagNextId(&sequence) == 1, "zero is reserved when sequence wraps");
+}
+
 int main(void)
 {
     test_linear();
@@ -527,6 +715,9 @@ int main(void)
     test_func();
     test_plan();
     test_unaligned();
+    test_diag();
+    test_diag_failures();
+    test_diag_transaction();
     printf("test_vsd_list: %d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

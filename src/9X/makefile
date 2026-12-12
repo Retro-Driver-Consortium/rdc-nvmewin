@@ -54,27 +54,29 @@ $(DEVICE).mpd : $(OBJS) $(DEVICE).res $(DEVICE).lnk $(LIBS) $(STUB)
 
 # Shared sources (after the default target above)
 
-nvmemain.obj: ..\nvmemain.c ..\nvmewin.h ..\nvme.h
+NVME_HEADERS = ..\nvmewin.h ..\nvme.h ..\nvmeinfo.h ..\nvmediag9x.h
+
+nvmemain.obj: ..\nvmemain.c $(NVME_HEADERS) ..\nvmebar.h ..\nvmecm9x.h
 	set CL=$(CFLAGS)
 	$(CL) -Fonvmemain.obj ..\nvmemain.c
 
-nvmecmd.obj: ..\nvmecmd.c ..\nvmewin.h ..\nvme.h
+nvmecmd.obj: ..\nvmecmd.c $(NVME_HEADERS) ..\nvmebar.h ..\nvmesplit9x.h
 	set CL=$(CFLAGS)
 	$(CL) -Fonvmecmd.obj ..\nvmecmd.c
 
-nvmesatl.obj: ..\nvmesatl.c ..\nvmewin.h ..\nvme.h
+nvmesatl.obj: ..\nvmesatl.c $(NVME_HEADERS)
 	set CL=$(CFLAGS)
 	$(CL) -Fonvmesatl.obj ..\nvmesatl.c
 
-nvmeutil.obj: ..\nvmeutil.c ..\nvmewin.h ..\nvme.h
+nvmeutil.obj: ..\nvmeutil.c $(NVME_HEADERS)
 	set CL=$(CFLAGS)
 	$(CL) -Fonvmeutil.obj ..\nvmeutil.c
 
-nvmevmd.obj: ..\nvmevmd.c ..\nvmewin.h ..\vmdcore.h
+nvmevmd.obj: ..\nvmevmd.c $(NVME_HEADERS) ..\vmdcore.h
 	set CL=$(CFLAGS)
 	$(CL) -Fonvmevmd.obj ..\nvmevmd.c
 
-nvmecpl.obj: ..\nvmecpl.c ..\nvmewin.h ..\nvme.h
+nvmecpl.obj: ..\nvmecpl.c $(NVME_HEADERS) ..\nvmesplit9x.h
 	set CL=$(CFLAGS)
 	$(CL) -Fonvmecpl.obj ..\nvmecpl.c
 

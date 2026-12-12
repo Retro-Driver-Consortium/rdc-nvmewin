@@ -1,6 +1,9 @@
 // handling NVME completions
 #include "nvmewin.h"
 #include "nvmeutil.h"
+#ifdef NVMEWIN_W9X
+#include "nvmesplit9x.h"
+#endif
 
 //
 // NvmeProcessGetLogPageCompletion - Handle Get Log Page command completion
@@ -456,10 +459,107 @@ BOOLEAN NvmeProcessAdminCompletion(IN PHW_DEVICE_EXTENSION DevExt)
     // This acknowledges all processed completions and clears the interrupt
     if (processed) {
         NvmeRingDoorbell(DevExt, Queue->QueueId, FALSE, (USHORT)(Queue->CompletionQueueHead & Queue->QueueSizeMask));
+#ifdef NVMEWIN_W9X
+        // An idle adapter has no periodic timer to service this event.
+        if (DevExt->AerLogPending) NvmeArmHotPlug(DevExt);
+#endif
     }
 
     return processed;
 }
+
+#ifdef NVMEWIN_W9X
+static VOID NvmeFinishSplit9x(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb)
+{
+    PNVME_SRB_EXTENSION ext = (PNVME_SRB_EXTENSION)Srb->SrbExtension;
+    PNVME_LUN lun = &DevExt->Luns[NVME_LUN_INDEX(Srb)];
+
+    if (DevExt->XBounceSrb == Srb) DevExt->XBounceSrb = NULL;
+    DevExt->SplitActiveSrb = NULL;
+    if (lun->NonTaggedInFlight == Srb) lun->NonTaggedInFlight = NULL;
+    if (ext->SplitFirstError != NVME_SC_SUCCESS) {
+        NvmeSetSenseFromStatus(DevExt, Srb, ext->SplitFirstError);
+        Srb->DataTransferLength = 0;
+    } else {
+        Srb->DataTransferLength = ext->SplitBytes;
+        Srb->SrbStatus = SRB_STATUS_SUCCESS;
+    }
+    DevExt->Busy = FALSE;
+    NvmeCompleteSrb(DevExt, Srb);
+    NvmeNextRequest(DevExt);
+}
+
+static VOID NvmeCompleteSplitChild9x(IN PHW_DEVICE_EXTENSION DevExt, IN USHORT Cid, IN USHORT Status)
+{
+    ULONG index = Cid & ~NVME_SPLIT_CID_BASE;
+    PNVME_SPLIT_CHILD9X child;
+    PSCSI_REQUEST_BLOCK srb;
+    PNVME_SRB_EXTENSION ext;
+    PNVME_LUN lun;
+    BOOLEAN bounce;
+
+    if (index >= NVME_MAX_QUEUE_SIZE) return;
+    child = &DevExt->SplitChildren[index];
+    srb = child->Srb;
+    if (srb == NULL) return;
+    ext = (PNVME_SRB_EXTENSION)srb->SrbExtension;
+    lun = &DevExt->Luns[NVME_LUN_INDEX(srb)];
+    bounce = (BOOLEAN)(DevExt->XBounceSrb == srb);
+
+    if (Status == NVME_SC_SUCCESS) {
+        if (ext->SplitRead) {
+            PUCHAR data = bounce ? DevExt->XBounce : DevExt->SplitBuffer + child->Offset;
+            memcpy((PUCHAR)srb->DataBuffer + child->Offset, data, child->Bytes);
+        }
+        if (ext->HpOpcode == NVME_CMD_DSM) {
+            ext->PrpListPage = child->PrpPage;
+            NvmeMarkSuperseded(DevExt, srb);
+            ext->PrpListPage = 0xFF;
+        }
+        if (ext->HpOpcode == NVME_CMD_WRITE) {
+            // A successful slice can supersede an older write even when
+            // another slice of this parent fails or is lost to reset.
+            ULONGLONG first = ext->HpFirstLba, end = ext->HpLastLba;
+            ext->HpFirstLba += (child->Offset >> lun->BlockShift) << lun->LbaShift;
+            ext->HpLastLba = ext->HpFirstLba + ((child->Bytes >> lun->BlockShift) << lun->LbaShift) - 1;
+            NvmeMarkSuperseded(DevExt, srb);
+            ext->HpFirstLba = first;
+            ext->HpLastLba = end;
+        }
+    }
+    FreePrpListPage(DevExt, child->PrpPage);
+    if (bounce && Status == NVME_SC_SUCCESS && ext->SplitFirstError == NVME_SC_SUCCESS &&
+        ext->SplitNextOffset < ext->SplitBytes) {
+        // During recovery the old queues may still be drained, but the
+        // remainder belongs to the replay of the parent on the new queue.
+        if (!DevExt->Stopped && !NvmeSubmitBounceChild9x(DevExt, srb, child))
+            NvmeBeginRecovery(DevExt);
+        return;
+    }
+    FreePrpListPage(DevExt, child->MetaPage);
+    child->Srb = NULL;
+    if (NvmeSplitChildDone9x(Status, &ext->SplitFirstError, &ext->SplitOutstanding))
+        NvmeFinishSplit9x(DevExt, srb);
+}
+
+static VOID NvmeCompleteSplitFlush9x(IN PHW_DEVICE_EXTENSION DevExt, IN PNVME_QUEUE Queue, IN USHORT Status)
+{
+    PSCSI_REQUEST_BLOCK parent = DevExt->SplitActiveSrb;
+    PNVME_SRB_EXTENSION ext;
+
+    if (parent == NULL) return;
+    ext = (PNVME_SRB_EXTENSION)parent->SrbExtension;
+    if (Queue->QueueSize == 2) {
+        // The child is staged but has not reached the controller yet.
+        if (Status != NVME_SC_SUCCESS)
+            NvmeCompleteSplitChild9x(DevExt, NVME_SPLIT_CID_BASE, Status);
+        else if (!DevExt->Stopped)
+            NvmeSubmitSplitAfterFlush9x(DevExt);
+    } else if (NvmeSplitChildDone9x(Status, &ext->SplitFirstError, &ext->SplitOutstanding)) {
+        NvmeFinishSplit9x(DevExt, parent);
+    }
+}
+#endif
 
 //
 // NvmeProcessIoQueue - Process the completions of one I/O queue
@@ -526,6 +626,16 @@ static BOOLEAN NvmeProcessIoQueue(IN PHW_DEVICE_EXTENSION DevExt, IN PNVME_QUEUE
 #ifdef NVMEWIN_DBG_CMD
         ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeProcessIoCompletion - CID=%d Status=0x%04X SQHead=%d\n",
                        commandId, status, Queue->SubmissionQueueHead);
+#endif
+#ifdef NVMEWIN_W9X
+        if (commandId == NVME_SPLIT_FLUSH_CID) {
+            NvmeCompleteSplitFlush9x(DevExt, Queue, status);
+            continue;
+        }
+        if (commandId & NVME_SPLIT_CID_BASE) {
+            NvmeCompleteSplitChild9x(DevExt, commandId, status);
+            continue;
+        }
 #endif
         // Retrieve SRB from command ID using ScsiPortGetSrb
         Srb = NvmeGetSrbFromCommandId(DevExt, commandId);
@@ -609,7 +719,11 @@ static BOOLEAN NvmeProcessIoQueue(IN PHW_DEVICE_EXTENSION DevExt, IN PNVME_QUEUE
 
             // Complete the request - ScsiPort takes ownership of the SRB
             NvmeCompleteSrb(DevExt, Srb);
-            if (DevExt->Busy) {
+            if (DevExt->Busy
+#ifdef NVMEWIN_W9X
+                && DevExt->SplitActiveSrb == NULL
+#endif
+               ) {
                 // hopefully some resources freed up so signal that we can process next request
                 DevExt->Busy = FALSE;
                 NvmeNextRequest(DevExt);
