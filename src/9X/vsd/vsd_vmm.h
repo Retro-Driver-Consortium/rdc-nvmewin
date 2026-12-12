@@ -61,6 +61,22 @@ typedef struct VSD_DDB {
 
 #define VSD_SYS_DYNAMIC_INIT    0x001BUL    /* VMM.H 3219                    */
 #define VSD_SYS_DYNAMIC_EXIT    0x001CUL    /* VMM.H 3220                    */
+#define VSD_DIOC_OPEN           0
+#define VSD_DIOC_CLOSE          0xFFFFFFFFUL
+
+/* VWIN32.H DIOCParams, passed in ESI for W32_DEVICEIOCONTROL. */
+typedef struct VSD_DIOC {
+    unsigned long Internal[3];
+    unsigned long Code;
+    unsigned long InBuffer;
+    unsigned long InBytes;
+    unsigned long OutBuffer;
+    unsigned long OutBytes;
+    unsigned long BytesReturned;
+    unsigned long Overlapped;
+    unsigned long Device;
+    unsigned long Process;
+} VSD_DIOC;
 
 /* A VxD service is called with int 20h and a dword: the device id in the
  * high word, the service's ordinal in the low (VMM.H's VMMCall/VxDCall).

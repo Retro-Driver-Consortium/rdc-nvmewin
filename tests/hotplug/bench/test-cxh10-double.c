@@ -32,6 +32,9 @@ typedef uint64_t ULONGLONG;
 typedef void VOID, *PVOID;
 typedef union { ULONGLONG QuadPart; } PHYSICAL_ADDRESS;
 #include "nvme.h"
+#include "nvmesplit9x.h"
+#include "nvmebar.h"
+#define min(a, b) ((a) < (b) ? (a) : (b))
 
 /* Windows 2000 DDK srb.h function and completion values. */
 enum {
@@ -49,8 +52,8 @@ enum { RequestComplete, NextRequest, BusChangeDetected };
 typedef struct _SRB {
     struct _SRB *NextSrb;
     ULONG QueueTag;
-    PVOID SrbExtension, SenseInfoBuffer;
-    ULONG SenseInfoBufferLength, SrbFlags;
+    PVOID SrbExtension, SenseInfoBuffer, DataBuffer;
+    ULONG SenseInfoBufferLength, SrbFlags, DataTransferLength;
     unsigned SrbStatus, ScsiStatus, PathId, TargetId, Lun, TimeOutValue, Function, completions;
 } SCSI_REQUEST_BLOCK, *PSCSI_REQUEST_BLOCK;
 typedef struct {
@@ -59,16 +62,25 @@ typedef struct {
     ULONGLONG HpFirstLba, HpLastLba;
     BOOLEAN HpMutates, HpReplayWrite, HpSuperseded;
     UCHAR HpOpcode, PrpListPage;
-    USHORT HpDsmRanges;
+    USHORT HpDsmRanges, SplitFirstError, SplitOutstanding;
+    ULONG SplitBytes, SplitNextOffset;
+    BOOLEAN HpRetired, SplitRead;
 } NVME_SRB_EXTENSION, *PNVME_SRB_EXTENSION;
 
 typedef struct {
+    PSCSI_REQUEST_BLOCK Srb;
+    ULONG Offset, Bytes;
+    UCHAR PrpPage, MetaPage;
+} NVME_SPLIT_CHILD9X, *PNVME_SPLIT_CHILD9X;
+
+typedef struct {
     ULONG NamespaceId, GoneNsid, NativeLbaShift, NativeFormat, MetaSize, Protection, BlockSize, LbaShift;
-    ULONGLONG NativeSize;
+    UCHAR BlockShift;
+    ULONGLONG NativeSize, SizeInBlocks;
     UCHAR Nguid[16], Eui64[8];
     PSCSI_REQUEST_BLOCK NonTaggedInFlight;
     UCHAR Sense[18];
-    BOOLEAN SensePending;
+    BOOLEAN SensePending, PiAct, Thin;
 } NVME_LUN, *PNVME_LUN;
 typedef struct {
     ULONG QueueSize, QueueId, SubmissionQueueHead, SubmissionQueueTail;
@@ -76,6 +88,15 @@ typedef struct {
     PHYSICAL_ADDRESS SubmissionQueuePhys, CompletionQueuePhys;
     UCHAR SubmissionQueue[16 * NVME_SQ_ENTRY_SIZE], CompletionQueue[16 * NVME_CQ_ENTRY_SIZE];
 } NVME_QUEUE, *PNVME_QUEUE;
+#ifndef TEST_W9X
+#define MSIX_MODE_NONE 0
+#define MSIX_MODE_MSIX 2
+
+typedef struct {
+    ULONG Mode, Wanted;
+    BOOLEAN NoLine, Deferred;
+} MSIX_STATE, *PMSIX_STATE;
+#endif
 typedef struct {
     PSCSI_REQUEST_BLOCK HpHead, HpTail, HpIssued, HpPolling;
     BOOLEAN HpDraining, HpDrainActive, HpDmaStopped, HpRecovering, HpSettingUp, HpTimerSetup;
@@ -88,12 +109,21 @@ typedef struct {
     ULONG HpAdminStartedUsec, TimerUsec, MissedInterrupts, PollDrainTicks, HpElapsed;
     PSCSI_REQUEST_BLOCK posted, reenter, next_srb;
     unsigned dispatched;
+#ifdef TEST_W9X
+    ULONG WriteChildren, PostedChildren;
+    BOOLEAN TrimEnable, HpRetryHead, HpNamespaces;
+    ULONG AerLogTicks, PollWhy;
+#else
+    MSIX_STATE Msi;
+    BOOLEAN MsiIntMasked;
+    ULONG MsiEntries, MsiLastEntries, MsiElapsed;
+#endif
     UCHAR HpRetireStatus, ControllerSerialNumber[21], ControllerModelNumber[41], ControllerFirmwareRevision[9];
     ULONG HpTimerMs, HpRecoveryUsec, HpGraceUsec, HpSetupUsec, HpSetupStage, HpQueueStage;
-    ULONG HpQueuesWanted, HpNsCursor, HpNsCount, HpNsIds[NVMENT_MAX_LUNS * 2];
+    ULONG HpQueuesWanted, HpNsCursor, HpNsCount, HpNsIds[NVMEWIN_MAX_LUNS * 2];
     ULONG HpSetupPreviousTransfer, MaxTransferSizeBytes, HpCacheStartedUsec, HpRetryDelayUsec;
-    ULONG HpRetryLeftUsec, HpWrites[NVMENT_MAX_LUNS], HpTotalWrites, HpTicks;
-    ULONG Version, NsOffCount, NsOff[NVMENT_MAX_LUNS], LunCount, PrevLunCount;
+    ULONG HpRetryLeftUsec, HpWrites[NVMEWIN_MAX_LUNS], HpTotalWrites, HpTicks;
+    ULONG Version, NsOffCount, NsOff[NVMEWIN_MAX_LUNS], LunCount, PrevLunCount;
     ULONG IoQueuesAllocated, IoQueueCount, IoCapacity, CurrentQueueDepth;
     ULONG PrpListPageBitmap, CurrentPrpListPagesUsed, Oaes, Npss, PowerState, ApstTable[64];
     ULONG HmbEntries, SyncStatus, SyncDw0;
@@ -101,21 +131,28 @@ typedef struct {
 /* PCI FIELDS */
     BOOLEAN MissingSerial, MissingModel, ChangedSerial;
     ULONG EmptyNamespace;
-    PSCSI_REQUEST_BLOCK XBounceSrb;
+    PSCSI_REQUEST_BLOCK XBounceSrb, SplitActiveSrb;
+    NVME_SPLIT_CHILD9X SplitChildren[NVME_MAX_QUEUE_SIZE];
+    PUCHAR XBounce, SplitBuffer;
+    ULONG SplitAfterFlush;
+    BOOLEAN SplitEnabled, Sector4K, TransferReported;
+    UCHAR MaxDataTransferSizePower;
+    ULONG ReportedTransfer, PortTransferBytes, SgListPages;
     ULONGLONG ControllerCapabilities;
-    NVME_LUN Luns[NVMENT_MAX_LUNS], PrevLuns[NVMENT_MAX_LUNS];
+    NVME_LUN Luns[NVMEWIN_MAX_LUNS], PrevLuns[NVMEWIN_MAX_LUNS];
     NVME_QUEUE AdminQueue, IoQueues[4];
     PVOID UtilityBuffer;
     PHYSICAL_ADDRESS UtilityBufferPhys;
     ULONG now, callback_stalls, cc, csts, shn_due, enables, disables, shn_requests, delay_us, shn_delay, lose_admin;
     ULONG namespace_count, controller_ids, ns_ids, list_ids, cq_creates, sq_creates, admin_submits;
-    ULONG ns_seen[NVMENT_MAX_LUNS], complete_at, pending, next, interval;
+    ULONG ns_seen[NVMEWIN_MAX_LUNS], complete_at, pending, next, interval;
     ULONG dsm[8];
     ULONGLONG asq, acq;
     PVOID ControllerRegisters;
     NVME_COMMAND command;
     UCHAR pages[2 * NVME_PAGE_SIZE];
 } HW_DEVICE_EXTENSION, *PHW_DEVICE_EXTENSION;
+#define IoQueue IoQueues[0]
 static PHW_DEVICE_EXTENSION active;
 typedef enum { ScsiQuerySupportedControlTypes, ScsiStopAdapter, ScsiRestartAdapter } SCSI_ADAPTER_CONTROL_TYPE;
 typedef enum { ScsiAdapterControlSuccess, ScsiAdapterControlUnsuccessful } SCSI_ADAPTER_CONTROL_STATUS;
@@ -131,6 +168,13 @@ VOID NvmeBeginRecovery(PHW_DEVICE_EXTENSION);
 BOOLEAN NvmeAdminSync(PHW_DEVICE_EXTENSION, PNVME_COMMAND, ULONG);
 VOID NvmeCompleteSrb(PHW_DEVICE_EXTENSION, PSCSI_REQUEST_BLOCK);
 static BOOLEAN NvmeMatchNamespaces(PHW_DEVICE_EXTENSION);
+#ifdef TEST_W9X
+static VOID NvmeTrackIssued(PHW_DEVICE_EXTENSION, PSCSI_REQUEST_BLOCK);
+VOID NvmeTrackWrite(PHW_DEVICE_EXTENSION, PSCSI_REQUEST_BLOCK);
+static VOID NvmeCompleteSplitChild9x(PHW_DEVICE_EXTENSION, USHORT, USHORT);
+static ULONG NvmeSrbTimeLeft(PSCSI_REQUEST_BLOCK, ULONG);
+static PSCSI_REQUEST_BLOCK NvmeTakeHeldRequest(PHW_DEVICE_EXTENSION);
+#endif
 /* DRIVER INSERT */
 static VOID ScsiPortNotification(int kind, PHW_DEVICE_EXTENSION d, PSCSI_REQUEST_BLOCK srb)
 {
@@ -163,9 +207,14 @@ static VOID NvmeRequestTimer(PHW_DEVICE_EXTENSION d, ULONG usec)
     d->TimerArmed = TRUE;
     d->interval = d->TimerUsec = usec;
 }
+#ifndef TEST_W9X
 static VOID NvmeRunHeldRequest(PHW_DEVICE_EXTENSION d, BOOLEAN from_isr)
 { (void)d; (void)from_isr; assert(0); }
 static VOID NvmeHotPlugCheck(PHW_DEVICE_EXTENSION d) { (void)d; assert(0); }
+#else
+static VOID NvmeHotPlugCheck(PHW_DEVICE_EXTENSION d, BOOLEAN polled) { (void)d; (void)polled; }
+static VOID NvmeControllerGone(PHW_DEVICE_EXTENSION d) { NvmeBeginRecovery(d); }
+#endif
 static VOID NvmeEnterPollMode(PHW_DEVICE_EXTENSION d) { (void)d; assert(0); }
 static VOID NvmeStopForPort(PHW_DEVICE_EXTENSION d)
 { (void)d; assert(0); }
@@ -173,15 +222,69 @@ static BOOLEAN NvmeVmdRestore(PHW_DEVICE_EXTENSION d) { (void)d; return TRUE; }
 static BOOLEAN NvmeProcessIoCompletion(PHW_DEVICE_EXTENSION d)
 {
     PSCSI_REQUEST_BLOCK s = d->posted;
+#ifdef TEST_W9X
+    if (d->PostedChildren) {
+        ULONG completed = d->PostedChildren;
+        d->PostedChildren = 0;
+        for (ULONG i = 0; i < d->WriteChildren; i++) {
+            if (completed & (1U << i)) {
+                d->CurrentQueueDepth--;
+                NvmeCompleteSplitChild9x(d, NVME_SPLIT_CID_BASE | i, NVME_SC_SUCCESS);
+            }
+        }
+        return TRUE;
+    }
+    if (s && d->CurrentQueueDepth) d->CurrentQueueDepth--;
+#endif
     if (!s) return FALSE;
     d->posted = NULL;
     s->SrbStatus = SRB_STATUS_SUCCESS;
     NvmeCompleteSrb(d, s);
-    NvmeNextRequest(d);
+    if (d->Busy
+#ifdef TEST_W9X
+        && d->SplitActiveSrb == NULL
+#endif
+       ) {
+        d->Busy = FALSE;
+        NvmeNextRequest(d);
+    }
     return TRUE;
 }
 static VOID NvmeEnableInterrupts(PHW_DEVICE_EXTENSION d)
 { assert(d->InitComplete && d->PciAvailable); ++d->IntxSetup; }
+#ifndef TEST_W9X
+typedef VOID (*MSIX_INT_MASK)(PVOID context, BOOLEAN masked);
+
+static inline BOOLEAN MsixFallBack(PMSIX_STATE s) { (void)s; return FALSE; }
+static inline VOID MsixToIntx(PMSIX_STATE s) { (void)s; }
+static inline BOOLEAN MsixDeferredExpired(PMSIX_STATE s, ULONG elapsed)
+{ (void)s; (void)elapsed; return FALSE; }
+static inline BOOLEAN MsixWatchdogMissed(ULONG mode, BOOLEAN found, ULONG entries, PULONG last_entries)
+{
+    BOOLEAN moved = entries != *last_entries;
+    *last_entries = entries;
+    return found && (mode == MSIX_MODE_NONE || !moved);
+}
+static inline BOOLEAN MsixResync(PMSIX_STATE s, BOOLEAN masked, MSIX_INT_MASK int_mask)
+{ (void)s; (void)masked; (void)int_mask; return FALSE; }
+static inline VOID MsixModeChanged(PMSIX_STATE s, ULONG old_mode, BOOLEAN masked, MSIX_INT_MASK int_mask)
+{ (void)s; (void)old_mode; (void)masked; (void)int_mask; }
+static inline VOID NvmeMsiModeChanged(PHW_DEVICE_EXTENSION d, ULONG old_mode)
+{ MsixModeChanged(&d->Msi, old_mode, d->MsiIntMasked, NULL); }
+static inline VOID NvmeMsiArmHeld(PHW_DEVICE_EXTENSION d) { (void)d; }
+static inline VOID NvmeMsiEnable(PHW_DEVICE_EXTENSION d) { (void)d; }
+static inline VOID NvmeIntxGate(PHW_DEVICE_EXTENSION d) { (void)d; }
+#endif
+/* Some shared recovery functions use the NT branch in both bench builds. */
+static inline BOOLEAN NvmeMsiResync(PHW_DEVICE_EXTENSION d)
+{
+#ifdef TEST_W9X
+    (void)d;
+    return FALSE;
+#else
+    return MsixResync(&d->Msi, d->MsiIntMasked, NULL);
+#endif
+}
 static VOID WritePciConfigDword(PHW_DEVICE_EXTENSION d, ULONG offset, ULONG value)
 {
     assert(NVME_RECOVERY_PCI(d));
@@ -255,6 +358,7 @@ static BOOLEAN NvmeProcessAdminCompletion(PHW_DEVICE_EXTENSION d)
             if (!d->MissingSerial) memcpy(id->SerialNumber, d->ControllerSerialNumber, 20);
             if (d->ChangedSerial) id->SerialNumber[0] = 'Z';
             if (!d->MissingModel) memcpy(id->ModelNumber, d->ControllerModelNumber, 40);
+            id->MaxDataTransferSize = 4;
             id->NumberOfNamespaces = d->namespace_count;
             ++d->controller_ids;
             break;
@@ -268,6 +372,7 @@ static BOOLEAN NvmeProcessAdminCompletion(PHW_DEVICE_EXTENSION d)
             if (cmd->NSID != d->EmptyNamespace) {
                 PNVME_IDENTIFY_NAMESPACE ns = page;
                 ns->NamespaceSize = 1234;
+                ns->LbaFormats[0].LbaDataSize = 9;
                 if (cmd->NSID != d->MissingNamespace) {
                     ns->Eui64[0] = d->PrevLuns[cmd->NSID - 1].Eui64[0];
                     ns->Nguid[0] = cmd->NSID == d->ChangedNamespace ?
@@ -299,18 +404,26 @@ static PNVME_QUEUE NvmeIoQueue(PHW_DEVICE_EXTENSION d, ULONG i) { return &d->IoQ
 static VOID NvmeResetIoQueues(PHW_DEVICE_EXTENSION d, BOOLEAN clear) { (void)d; assert(clear); }
 static BOOLEAN NvmeRefreshCapabilities(PHW_DEVICE_EXTENSION d)
 { d->Version = 0x10400; return TRUE; }
-static VOID NvmeApplyTransfer(PHW_DEVICE_EXTENSION d, UCHAR mdts)
-{ (void)mdts; d->MaxTransferSizeBytes = 65536; }
-static BOOLEAN NvmeAddNamespaceData(PHW_DEVICE_EXTENSION d, ULONG id,
-                                    PNVME_IDENTIFY_NAMESPACE data, ULONG slot)
+#ifdef TEST_W9X
+static VOID NvmeSetSenseFromStatus(PHW_DEVICE_EXTENSION d, PSCSI_REQUEST_BLOCK s, USHORT status)
 {
-    d->Luns[slot].NamespaceId = id;
-    d->Luns[slot].NativeSize = data->NamespaceSize;
-    memcpy(d->Luns[slot].Nguid, data->Nguid, sizeof(data->Nguid));
-    memcpy(d->Luns[slot].Eui64, data->Eui64, sizeof(data->Eui64));
-    d->LunCount++;
-    return TRUE;
+    (void)d;
+    assert(status != NVME_SC_SUCCESS);
+    s->SrbStatus = SRB_STATUS_ERROR;
 }
+
+static BOOLEAN NvmeSubmitBounceChild9x(PHW_DEVICE_EXTENSION d, PSCSI_REQUEST_BLOCK s, PNVME_SPLIT_CHILD9X child)
+{
+    (void)d; (void)s; (void)child;
+    assert(!"Unexpected bounce continuation");
+    return FALSE;
+}
+
+static VOID NvmeSubmitSplitAfterFlush9x(PHW_DEVICE_EXTENSION d)
+{
+    d->SplitAfterFlush++;
+}
+#endif
 static VOID NvmeApplyController(PHW_DEVICE_EXTENSION d, PNVME_IDENTIFY_CONTROLLER id)
 {
     (void)id;
@@ -323,14 +436,14 @@ static BOOLEAN NvmeSetPowerState(PHW_DEVICE_EXTENSION d, UCHAR power)
     cmd.CDW0.Fields.Opcode = NVME_ADMIN_SET_FEATURES;
     cmd.CDW10 = NVME_FEAT_POWER_MGMT;
     cmd.CDW11 = power;
-    return NvmeAdminSync(d, &cmd, NVMENT_ADMIN_TIMEOUT_MS);
+    return NvmeAdminSync(d, &cmd, NVMEWIN_ADMIN_TIMEOUT_MS);
 }
 static BOOLEAN NvmeEnableHmb(PHW_DEVICE_EXTENSION d)
 {
     NVME_COMMAND cmd = {0};
     cmd.CDW0.Fields.Opcode = NVME_ADMIN_SET_FEATURES;
     cmd.CDW10 = NVME_FEAT_HMB;
-    return d->HmbOn = NvmeAdminSync(d, &cmd, NVMENT_ADMIN_TIMEOUT_MS);
+    return d->HmbOn = NvmeAdminSync(d, &cmd, NVMEWIN_ADMIN_TIMEOUT_MS);
 }
 static VOID NvmeSubmitAer(PHW_DEVICE_EXTENSION d) { assert(d->InitComplete && !d->pending); }
 static BOOLEAN NvmeCanQueueSrb(PSCSI_REQUEST_BLOCK s) { return s->Function == SRB_FUNCTION_EXECUTE_SCSI; }
@@ -341,9 +454,46 @@ static BOOLEAN ScsiSuccess(PHW_DEVICE_EXTENSION d, PSCSI_REQUEST_BLOCK s)
 { return ScsiError(d, s, SRB_STATUS_SUCCESS); }
 static BOOLEAN ScsiBusy(PHW_DEVICE_EXTENSION d, PSCSI_REQUEST_BLOCK s)
 { return ScsiError(d, s, SRB_STATUS_BUSY); }
+#ifdef TEST_W9X
+static void issue_write(PHW_DEVICE_EXTENSION d, PSCSI_REQUEST_BLOCK s)
+{
+    PNVME_SRB_EXTENSION ext = s->SrbExtension;
+    NvmeTrackIssued(d, s);
+    NvmeTrackWrite(d, s);
+    ext->HpOpcode = NVME_CMD_WRITE;
+    ext->HpMutates = TRUE;
+    s->SrbStatus = SRB_STATUS_PENDING;
+    d->Luns[0].NonTaggedInFlight = s;
+    d->CurrentQueueDepth = d->WriteChildren ? d->WriteChildren : 1;
+    if (d->WriteChildren || d->HpSerialize || d->HpDraining) d->Busy = TRUE;
+    if (d->WriteChildren) {
+        d->SplitActiveSrb = s;
+        ext->SplitBytes = s->DataTransferLength;
+        ext->SplitOutstanding = (USHORT)d->WriteChildren;
+        for (ULONG i = 0; i < d->WriteChildren; i++) {
+            PNVME_SPLIT_CHILD9X child = &d->SplitChildren[i];
+            child->Srb = s;
+            child->Offset = i * 128 * 1024;
+            child->Bytes = 128 * 1024;
+            child->PrpPage = child->MetaPage = 0xFF;
+        }
+    }
+    NvmeArmWatchdog(d);
+}
+#endif
 static BOOLEAN NvmeDispatchSrb(PVOID d, PSCSI_REQUEST_BLOCK s, BOOLEAN poll)
 {
     PHW_DEVICE_EXTENSION dev = d;
+#ifdef TEST_W9X
+    if (!poll) {
+        PNVME_SRB_EXTENSION ext = s->SrbExtension;
+        assert(dev->InitComplete && !dev->Stopped && !dev->HpRecovering && dev->HpDrainActive);
+        assert(ext->HpReplayWrite && s->DataTransferLength);
+        ++dev->dispatched;
+        issue_write(dev, s);
+        return TRUE;
+    }
+#endif
     assert(dev->InitComplete && !dev->Stopped && !dev->HpRecovering && poll);
     ++dev->dispatched;
     return ScsiSuccess(d, s);
@@ -352,12 +502,17 @@ static BOOLEAN NvmeDispatchSrb(PVOID d, PSCSI_REQUEST_BLOCK s, BOOLEAN poll)
 static void init_controller(HW_DEVICE_EXTENSION *d, ULONG namespaces)
 {
     memset(d, 0, sizeof(*d));
+#ifndef TEST_W9X
+    d->Msi.Mode = d->Msi.Wanted = MSIX_MODE_NONE;
+#endif
     active = d;
     d->HotPlug = d->IdentityKnown = d->InitComplete = TRUE;
     d->namespace_count = d->LunCount = namespaces;
     for (ULONG i = 0; i < namespaces; ++i) {
         d->Luns[i].NamespaceId = i + 1;
         d->Luns[i].NativeSize = 1234;
+        d->Luns[i].NativeLbaShift = d->Luns[i].BlockShift = 9;
+        d->Luns[i].BlockSize = 512;
     }
     d->ControllerSerialNumber[0] = 'A';
     d->ControllerModelNumber[0] = 'B';
@@ -397,7 +552,7 @@ static void init(HW_DEVICE_EXTENSION *d, ULONG namespaces)
 
 static void tick(HW_DEVICE_EXTENSION *d, ULONG elapsed)
 {
-    ULONG limit = d->HpAdminPending ? NVMENT_HOTPLUG_ADMIN_STALL_USEC : NVMENT_HOTPLUG_TICK_STALL_USEC;
+    ULONG limit = d->HpAdminPending ? NVMEWIN_HOTPLUG_ADMIN_STALL_USEC : NVMEWIN_HOTPLUG_TICK_STALL_USEC;
     d->now += elapsed;
     d->HpTimerMs += elapsed / 1000;
     d->callback_stalls = 0;
@@ -461,7 +616,7 @@ static void final_tick(void)
     ext.HpOpcode = NVME_CMD_WRITE;
     NvmeTrackWrite(&d, &s);
     NvmeBeginRecovery(&d);
-    d.HpRecoveryUsec = NVMENT_HOTPLUG_GRACE_USEC - 10000;
+    d.HpRecoveryUsec = NVMEWIN_HOTPLUG_GRACE_USEC - 10000;
     tick(&d, 10000);
     assert(d.InitComplete && s.completions == 1 && s.SrbStatus == SRB_STATUS_BUS_RESET);
     puts("Final-tick success retires old work with BUS_RESET");
@@ -532,7 +687,7 @@ static void drain_reentry(void)
     SCSI_REQUEST_BLOCK new_srb = {.SrbExtension = &new_ext, .TimeOutValue = 10};
     init(&d, 1);
     d.csts = 0; /* readable BAR, RDY dropped */
-    d.TimerUsec = NVMENT_WATCHDOG_USEC;
+    d.TimerUsec = NVMEWIN_WATCHDOG_USEC;
     NvmeTrackIssued(&d, &old_srb);
     d.posted = &old_srb;
     d.reenter = &new_srb;
@@ -553,9 +708,9 @@ static void restart(void)
     d.InitComplete = FALSE;
     d.cc = 0;
     d.csts = UINT32_MAX;
-    d.HpRetryLeftUsec = NVMENT_HOTPLUG_USEC;
+    d.HpRetryLeftUsec = NVMEWIN_HOTPLUG_USEC;
     assert(HwAdapterControl(&d, ScsiRestartAdapter, NULL) == ScsiAdapterControlUnsuccessful);
-    assert(!d.HpPortStopped && d.TimerArmed && d.TimerUsec == NVMENT_HOTPLUG_USEC);
+    assert(!d.HpPortStopped && d.TimerArmed && d.TimerUsec == NVMEWIN_HOTPLUG_USEC);
     NvmeTimer(&d);
     assert(d.HpRecovering && d.TimerArmed);
     d.csts = 0;
@@ -568,7 +723,12 @@ static void restart(void)
     d.cc = d.csts = d.delay_us = 0;
     d.next_srb = &queued;
     assert(HwAdapterControl(&d, ScsiRestartAdapter, NULL) == ScsiAdapterControlSuccess);
-    assert(d.dispatched == 1 && queued.completions == 1 && d.TimerArmed);
+    assert(d.dispatched == 1 && queued.completions == 1);
+#ifdef TEST_W9X
+    assert(!d.TimerArmed);
+#else
+    assert(d.TimerArmed);
+#endif
     puts("Restart failure arms retry; a successful restart delivers port-queued I/O");
 }
 
@@ -587,9 +747,9 @@ static void reset_and_abort(ULONG shn_delay)
     NvmeTrackWrite(&d, &write);
     assert(HwStartIo(&d, &abort) && abort.SrbStatus == SRB_STATUS_ABORT_FAILED);
     assert(abort.completions == 1 && write.completions == 0);
-    BOOLEAN fast = shn_delay < NVMENT_HOTPLUG_SETUP_USEC;
+    BOOLEAN fast = shn_delay < NVMEWIN_HOTPLUG_SETUP_USEC;
     assert(HwResetBus(&d, 0) == fast);
-    assert(d.callback_stalls == NVMENT_HOTPLUG_SETUP_USEC && d.TimerArmed);
+    assert(d.callback_stalls == NVMEWIN_HOTPLUG_SETUP_USEC && d.TimerArmed);
     assert(d.HpCacheWaiting == !fast && d.disables == (ULONG)fast);
     assert(write.completions == (unsigned)fast);
     if (!fast) {
@@ -621,7 +781,7 @@ static void lost_command(void)
     assert(d.HpSetupFailed && !d.HpSetupStage && d.enables == 1);
     for (int i = 0; d.HpRecovering && i < 100; ++i) tick(&d, 10000);
     assert(d.InitComplete && d.enables == 2 && d.disables == 1 && d.controller_ids == 1);
-    assert(d.HpRecoveryUsec < NVMENT_HOTPLUG_GRACE_USEC);
+    assert(d.HpRecoveryUsec < NVMEWIN_HOTPLUG_GRACE_USEC);
     puts("Lost admin CID times out across ticks; one confirmed disable before reissue");
 }
 
@@ -638,7 +798,7 @@ static void return_identity(BOOLEAN saved_serial, BOOLEAN serial, BOOLEAN model,
     d.MissingNamespace = nsid_present ? 0 : 1;
     d.ChangedNamespace = replacement ? 1 : 0;
     NvmeBeginRecovery(&d);
-    if (replacement) d.HpRecoveryUsec = NVMENT_HOTPLUG_GRACE_USEC - 10000;
+    if (replacement) d.HpRecoveryUsec = NVMEWIN_HOTPLUG_GRACE_USEC - 10000;
     tick(&d, 10000);
     if (saved_serial && serial && model && nsid_present && !replacement) {
         assert(d.InitComplete && d.cq_creates == 4 && !d.IdentityHeld);
@@ -675,7 +835,7 @@ static void incomplete_namespace(BOOLEAN hole, BOOLEAN final)
 #ifdef TEST_W9X
     assert(!d.HpPciWriteRefused);
 #endif
-    if (final) d.HpRecoveryUsec = NVMENT_HOTPLUG_GRACE_USEC - 10000;
+    if (final) d.HpRecoveryUsec = NVMEWIN_HOTPLUG_GRACE_USEC - 10000;
     tick(&d, 10000);
     assert(!d.Replaced && !d.InitComplete && !d.cq_creates && d.ns_ids == 1);
     if (final) {
@@ -699,7 +859,7 @@ static void empty_identify_page(BOOLEAN final)
     d.csts = d.cc = d.delay_us = 0;
     d.EmptyNamespace = 1;
     NvmeBeginRecovery(&d);
-    if (final) d.HpRecoveryUsec = NVMENT_HOTPLUG_GRACE_USEC - 10000;
+    if (final) d.HpRecoveryUsec = NVMEWIN_HOTPLUG_GRACE_USEC - 10000;
     tick(&d, 10000);
     assert(!d.Replaced && !d.InitComplete && !d.cq_creates);
     if (final) {
@@ -821,10 +981,10 @@ static void permanent_drop(BOOLEAN config_available, BOOLEAN relocated)
     NvmeTrackWrite(&d, &issued);
     NvmeBeginRecovery(&d);
     NvmeHoldRequest(&d, &held);
-    for (ULONG elapsed = 0; elapsed < NVMENT_HOTPLUG_GRACE_USEC;
-         elapsed += NVMENT_WATCHDOG_USEC) {
+    for (ULONG elapsed = 0; elapsed < NVMEWIN_HOTPLUG_GRACE_USEC;
+         elapsed += NVMEWIN_WATCHDOG_USEC) {
         assert(issued.completions == 0 && held.completions == 0);
-        tick(&d, NVMENT_WATCHDOG_USEC);
+        tick(&d, NVMEWIN_WATCHDOG_USEC);
     }
     assert(d.HpOffline && !d.HpRecovering && !d.HpGraceUsec);
     assert(!d.HpIssued && !d.HpHead && !d.HpTotalWrites);
@@ -857,8 +1017,269 @@ static void return_with_interrupts(BOOLEAN config_available, BOOLEAN poll_mode)
 }
 #endif
 
+#ifdef TEST_W9X
+static void ordered_split(BOOLEAN deferred, BOOLEAN flush_last, USHORT flush_status)
+{
+    HW_DEVICE_EXTENSION d;
+    NVME_SRB_EXTENSION ext = {0};
+    SCSI_REQUEST_BLOCK parent = {.SrbExtension = &ext, .DataTransferLength = 256 * 1024};
+    ULONG children = deferred ? 1 : 2;
+
+    init(&d, 1);
+    d.IoQueue.QueueSize = deferred ? 2 : 16;
+    d.SplitActiveSrb = d.Luns[0].NonTaggedInFlight = &parent;
+    NvmeTrackIssued(&d, &parent);
+    ext.SplitBytes = parent.DataTransferLength;
+    ext.SplitOutstanding = (USHORT)(children + !deferred);
+    d.SgListPages = 16;
+    d.PrpListPageBitmap = (1U << children) - 1;
+    d.CurrentPrpListPagesUsed = children;
+    for (ULONG i = 0; i < children; i++) {
+        d.SplitChildren[i].Srb = &parent;
+        d.SplitChildren[i].PrpPage = (UCHAR)i;
+        d.SplitChildren[i].MetaPage = 0xFF;
+    }
+    if (flush_last) {
+        for (ULONG i = 0; i < children; i++) NvmeCompleteSplitChild9x(&d, NVME_SPLIT_CID_BASE | i, 0);
+        assert(!parent.completions && d.SplitActiveSrb == &parent);
+    }
+    NvmeCompleteSplitFlush9x(&d, &d.IoQueue, flush_status);
+    if (!flush_last && !(deferred && flush_status)) {
+        assert(!parent.completions && d.SplitActiveSrb == &parent);
+        for (ULONG i = 0; i < children; i++) NvmeCompleteSplitChild9x(&d, NVME_SPLIT_CID_BASE | i, 0);
+    }
+    assert(d.SplitAfterFlush == (ULONG)(deferred && !flush_status));
+    assert(ext.SplitFirstError == flush_status && parent.completions == 1);
+    assert(parent.DataTransferLength == (flush_status ? 0 : ext.SplitBytes));
+    assert(parent.SrbStatus == (flush_status ? SRB_STATUS_ERROR : SRB_STATUS_SUCCESS));
+    assert(d.SplitActiveSrb == NULL && d.Luns[0].NonTaggedInFlight == NULL);
+    assert(!d.PrpListPageBitmap && !d.CurrentPrpListPagesUsed);
+}
+
+static void split_reset_and_replay(BOOLEAN final, BOOLEAN eligible, USHORT first_error)
+{
+    HW_DEVICE_EXTENSION d;
+    NVME_SRB_EXTENSION ext = {0};
+    SCSI_REQUEST_BLOCK parent = {.SrbExtension = &ext, .DataTransferLength = 256 * 1024,
+                                 .TimeOutValue = eligible ? 10 : 1};
+
+    init(&d, 1);
+    d.csts = d.cc = d.delay_us = 0;
+    if (!eligible) d.HpTimerMs = 1000;
+    d.SplitActiveSrb = &parent;
+    d.SplitChildren[0].Srb = &parent;
+    NvmeTrackIssued(&d, &parent);
+    ext.HpOpcode = NVME_CMD_READ;
+    ext.SplitOutstanding = 1;  /* Another child already completed. */
+    ext.SplitFirstError = first_error;
+    NvmeBeginRecovery(&d);
+    if (final) d.HpRecoveryUsec = NVMEWIN_HOTPLUG_GRACE_USEC - 10000;
+    tick(&d, 10000);
+    assert(d.InitComplete && d.SplitActiveSrb == NULL && d.SplitChildren[0].Srb == NULL);
+    assert(!ext.SplitOutstanding);
+    if (eligible && !final && !first_error) {
+        assert(!parent.completions && d.HpHead == &parent && parent.DataTransferLength == 256 * 1024);
+        NvmeFailHeldRequests(&d, SRB_STATUS_BUS_RESET);
+    } else {
+        assert(parent.SrbStatus == (first_error ? SRB_STATUS_ERROR :
+                                   final ? SRB_STATUS_BUS_RESET : SRB_STATUS_ABORTED));
+    }
+    assert(parent.completions == 1 && parent.DataTransferLength == 0);
+}
+
+static void recovery_deadlines(ULONG timeout, ULONG elapsed, BOOLEAN overdue, ULONG poll_ms)
+{
+    HW_DEVICE_EXTENSION d;
+    NVME_SRB_EXTENSION ext = {0};
+    SCSI_REQUEST_BLOCK srb = {.SrbExtension = &ext, .TimeOutValue = timeout};
+
+    init(&d, 1);
+    issue_write(&d, &srb);
+    d.HpTimerMs = elapsed;
+    assert(NvmeIssuedTimedOut9x(&d) == overdue);
+    ext.HpRetired = TRUE;
+    assert(!NvmeIssuedTimedOut9x(&d));
+    ext.HpRetired = FALSE;
+    d.HpTimerMs = (timeout ? timeout : 10) * 1000 - NVMEWIN_HOTPLUG_USEC / 1000;
+    assert(NvmeIssuedTimedOut9x(&d));
+
+    d.HpTimerMs = 0;
+    d.PollMode = TRUE;
+    NvmePollSrb(&d, &srb);
+    assert(d.HpRecovering && !d.HpPolling && !srb.completions);
+    assert(d.HpTimerMs - ext.HpStartedMs == poll_ms);
+}
+
+static void lost_write_completion(ULONG children, BOOLEAN hotplug, BOOLEAN port_reset, BOOLEAN poll_mode)
+{
+    HW_DEVICE_EXTENSION d;
+    NVME_SRB_EXTENSION ext = {0};
+    ULONG bytes = children ? children * 128 * 1024 : 128 * 1024;
+    SCSI_REQUEST_BLOCK write = {.SrbExtension = &ext, .DataTransferLength = bytes, .TimeOutValue = 8};
+    SCSI_REQUEST_BLOCK queued = {0};
+    ULONG all_children = (1U << children) - 1;
+
+    init(&d, 1);
+    d.delay_us = 0;
+    d.shn_delay = 1000;
+    d.HotPlug = hotplug;
+    d.PollMode = poll_mode;
+    d.WriteChildren = children;
+    issue_write(&d, &write);
+    d.PostedChildren = all_children & ~1U;
+    d.now += d.TimerUsec;
+    NvmeTimer(&d);
+    assert(d.csts == NVME_CSTS_RDY && d.CurrentQueueDepth == 1 && !write.completions);
+    assert(ext.SplitOutstanding == (children != 0));
+    assert(!d.next && !d.HpRecovering);
+
+    if (port_reset) {
+        d.next_srb = &queued;
+        assert(HwResetBus(&d, 0));
+        assert(d.next == 1 && queued.completions == 1);
+    } else {
+        if (poll_mode) {
+            NvmePollSrb(&d, &write);
+            assert(d.HpRecovering && !d.HpPolling);
+            assert(NvmeSrbTimeLeft(&write, d.HpTimerMs) < 4000);
+        }
+        for (unsigned i = 0; i < 100 && !d.HpRecovering; i++) {
+            assert(d.TimerArmed);
+            d.now += d.TimerUsec;
+            NvmeTimer(&d);
+        }
+        assert(d.HpRecovering && d.Stopped && !write.completions);
+        for (unsigned i = 0; i < 100 && d.HpRecovering; i++) {
+            assert(d.TimerArmed);
+            d.now += d.TimerUsec;
+            NvmeTimer(&d);
+        }
+    }
+    assert(d.InitComplete && !d.HpRecovering && d.disables == 1 && d.enables == 1);
+    assert(!d.SplitActiveSrb && !d.SplitChildren[0].Srb && !ext.SplitOutstanding);
+    assert(!d.HpIssued && !d.HpTotalWrites && !d.Luns[0].NonTaggedInFlight);
+
+    if (hotplug && !port_reset) {
+        assert(!write.completions && d.HpHead == &write && write.DataTransferLength == bytes);
+        assert(d.TimerArmed);
+        NvmeTimer(&d);
+        assert(d.dispatched == 1 && d.HpIssued == &write && !d.HpHead);
+        assert(d.CurrentQueueDepth == (children ? children : 1));
+        assert(d.Busy && d.next == 0);
+        // The replay submits the entire parent, including the 15 slices already completed.
+        d.PostedChildren = all_children;
+        if (!children) d.posted = &write;
+        NvmeTimer(&d);
+        assert(write.SrbStatus == SRB_STATUS_SUCCESS && write.DataTransferLength == bytes);
+    } else {
+        assert(write.SrbStatus == SRB_STATUS_BUS_RESET && !write.DataTransferLength);
+    }
+    assert(write.completions == 1 && !d.HpIssued && !d.HpHead && !d.SplitActiveSrb);
+    assert(!d.Busy && d.next == 1);
+}
+
+static void transfer_limits(void)
+{
+    HW_DEVICE_EXTENSION d;
+    NVME_IDENTIFY_NAMESPACE ns = {0};
+    UCHAR vpd[12];
+
+    init(&d, 1);
+    d.LunCount = 0;
+    d.SplitEnabled = TRUE;
+    d.IoQueue.QueueSize = 32;
+    d.SgListPages = 32;
+    NvmeApplyTransfer(&d, 5);
+    ns.NamespaceSize = 65536;
+    ns.LbaFormats[0].LbaDataSize = 9;
+    ns.LbaFormats[0].MetadataSize = 8;
+    assert(NvmeAddNamespaceData(&d, 1, &ns, 0));
+    assert(d.MaxTransferSizeBytes == 128 * 1024);
+    d.PortTransferBytes = NvmePortTransferLimit9x(&d);
+    d.TransferReported = TRUE;
+    d.ReportedTransfer = d.PortTransferBytes;
+    assert(d.PortTransferBytes == 14 * 128 * 1024);
+    ns.LbaFormats[0].MetadataSize = 16;
+    assert(NvmeAddNamespaceData(&d, 2, &ns, 1));
+    NvmeApplyTransfer(&d, 6);
+    assert(d.MaxTransferSizeBytes == 128 * 1024);
+    assert(NvmePortTransferLimit9x(&d) == d.PortTransferBytes);
+    read_vpd_limit(&d, &d.Luns[1], vpd);
+    assert(vpd[8] == 0 && vpd[9] == 0 && vpd[10] == 14 && vpd[11] == 0);
+
+    d.TransferReported = FALSE;
+    d.LunCount = 0;
+    NvmeApplyTransfer(&d, 6);
+    ns.LbaFormats[0].MetadataSize = 0;
+    assert(NvmeAddNamespaceData(&d, 1, &ns, 0));
+    d.PortTransferBytes = NvmePortTransferLimit9x(&d);
+    d.TransferReported = TRUE;
+    ns.LbaFormats[0].MetadataSize = 16;
+    assert(!NvmeAddNamespaceData(&d, 2, &ns, 1));
+    assert(d.LunCount == 1 && d.MaxTransferSizeBytes == 256 * 1024);
+
+    d.TransferReported = FALSE;
+    d.LunCount = 0;
+    NvmeApplyTransfer(&d, 7);
+    ns.LbaFormats[0].MetadataSize = 16;
+    assert(NvmeAddNamespaceData(&d, 1, &ns, 0) && d.MaxTransferSizeBytes == 128 * 1024);
+    d.PortTransferBytes = NvmePortTransferLimit9x(&d);
+    d.TransferReported = TRUE;
+    assert(d.LunCount == 1 && d.MaxTransferSizeBytes == 128 * 1024);
+
+    d.LunCount = 0;
+    d.TransferReported = FALSE;
+    ns.LbaFormats[0].MetadataSize = 0;
+    assert(NvmeAddNamespaceData(&d, 1, &ns, 0));
+    d.PortTransferBytes = NvmePortTransferLimit9x(&d);
+    d.TransferReported = TRUE;
+    assert(d.PortTransferBytes == 2 * 1024 * 1024);
+    ns.LbaFormats[0].MetadataSize = 16;
+    assert(!NvmeAddNamespaceData(&d, 2, &ns, 1));
+    d.XBounce = d.pages;
+    assert(NvmeAddNamespaceData(&d, 2, &ns, 1));
+    assert(NvmePortTransferLimit9x(&d) == 2 * 1024 * 1024);
+    puts("Discovery transfer ceilings survive metadata namespace add and reinitialization");
+}
+
+static void split_expiry_without_fence(void)
+{
+    HW_DEVICE_EXTENSION d;
+    NVME_SRB_EXTENSION ext = {0};
+    SCSI_REQUEST_BLOCK parent = {.SrbExtension = &ext, .DataTransferLength = 256 * 1024};
+
+    init(&d, 1);
+    d.PciAvailable = FALSE;
+    d.SplitActiveSrb = &parent;
+    d.PrpListPageBitmap = 1;
+    NvmeTrackIssued(&d, &parent);
+    NvmeBeginRecovery(&d);
+    // SHN was attempted, but CC now reads all ones while CSTS still reads ready.
+    d.HpCacheWaiting = TRUE;
+    d.cc = UINT32_MAX;
+    tick(&d, NVMEWIN_WATCHDOG_USEC);
+    assert(parent.completions == 0 && d.SplitActiveSrb == &parent);
+    d.HpRecoveryUsec = NVMEWIN_HOTPLUG_GRACE_USEC - NVMEWIN_WATCHDOG_USEC;
+    tick(&d, NVMEWIN_WATCHDOG_USEC);
+    assert(d.HpOffline && !d.HpRecovering && !d.HpDmaStopped && !d.disables);
+    assert(d.PrpListPageBitmap == 1 && d.SplitActiveSrb == NULL && d.HpIssued == NULL);
+    assert(parent.completions == 1 && parent.SrbStatus == SRB_STATUS_SELECTION_TIMEOUT);
+    assert(parent.DataTransferLength == 0);
+    puts("9x split parent expires without a DMA fence while retaining its DMA pages");
+}
+#endif
+
 int main(void)
 {
+#ifndef TEST_W9X
+    HW_DEVICE_EXTENSION d;
+    UCHAR vpd[12];
+    init(&d, 1);
+    d.PortTransferBytes = 2 * 1024 * 1024;
+    d.MaxTransferSizeBytes = 128 * 1024;
+    read_vpd_limit(&d, &d.Luns[0], vpd);
+    assert(vpd[8] == 0 && vpd[9] == 0 && vpd[10] == 1 && vpd[11] == 0);
+#endif
     slow_reattach(16, TRUE, FALSE, 8000);
     slow_reattach(32, FALSE, TRUE, 8000);
     slow_reattach(32, TRUE, FALSE, 15000);
@@ -891,6 +1312,32 @@ int main(void)
     permanent_drop(TRUE, TRUE);
     puts("Issued and held writes retire at expiry, including the real relocated PCI fence");
 #ifdef TEST_W9X
+    ordered_split(FALSE, FALSE, NVME_SC_INVALID_FIELD);
+    ordered_split(FALSE, TRUE, NVME_SC_INVALID_FIELD);
+    ordered_split(FALSE, TRUE, NVME_SC_SUCCESS);
+    ordered_split(TRUE, FALSE, NVME_SC_INVALID_FIELD);
+    ordered_split(TRUE, FALSE, NVME_SC_SUCCESS);
+    puts("ORDERED split parents honor early and late flush completions");
+    transfer_limits();
+    split_reset_and_replay(TRUE, TRUE, 0);
+    split_reset_and_replay(FALSE, FALSE, 0);
+    split_reset_and_replay(FALSE, TRUE, NVME_SC_INVALID_FIELD);
+    split_reset_and_replay(FALSE, TRUE, 0);
+    puts("Split reset and replay preserve the buffer until a terminal failure");
+    // Polling reserves one second for the port's timeout before applying any recovery lead.
+    recovery_deadlines(4, 800, FALSE, 3000);
+    recovery_deadlines(10, 6900, TRUE, 5800);
+    recovery_deadlines(0, 6900, TRUE, 5800);
+    puts("9x recovery deadlines preserve short SRB budgets and reserve time for replay on longer SRBs");
+    lost_write_completion(16, TRUE, FALSE, FALSE);
+    lost_write_completion(0, TRUE, FALSE, FALSE);
+    lost_write_completion(16, FALSE, FALSE, FALSE);
+    lost_write_completion(0, FALSE, FALSE, FALSE);
+    lost_write_completion(16, TRUE, TRUE, FALSE);
+    lost_write_completion(0, TRUE, TRUE, FALSE);
+    lost_write_completion(0, TRUE, FALSE, TRUE);
+    puts("9x lost write CQE: split and ordinary writes replay or retire, and port reset resumes admission");
+    split_expiry_without_fence();
     return_with_interrupts(FALSE, FALSE);
     return_with_interrupts(FALSE, TRUE);
     return_with_interrupts(TRUE, FALSE);

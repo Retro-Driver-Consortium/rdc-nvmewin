@@ -968,15 +968,18 @@ static USHORT NvmeFencedCommand(IN USHORT Command)
 
 #ifdef NVMEWIN_W9X
 enum {
-    PciPortRead, PciPortWrite, PciPortFence, PciPortSaveIdentity, PciPortCheckIdentity
+    PciPortRead, PciPortWrite, PciPortFence, PciPortSaveIdentity, PciPortCheckIdentity, PciPortClearIntx
 };
 
-static BOOLEAN NvmePciPortWriteMatches(IN PHW_DEVICE_EXTENSION DevExt)
+static BOOLEAN NvmePciPortWriteMatches(IN PHW_DEVICE_EXTENSION DevExt, IN BOOLEAN ExactBar)
 {
     ULONG bar0 = NvmeReadPciPortDword(DevExt, PCI_BASE_ADDRESS_0);
     ULONG bar1 = 0;
 
     if ((DevExt->HpPciBar0 & 0x6) == 0x4) bar1 = NvmeReadPciPortDword(DevExt, PCI_BASE_ADDRESS_1);
+    if (ExactBar) {
+        return (BOOLEAN)(bar0 == DevExt->HpPciBar0 && bar1 == DevExt->HpPciBar1);
+    }
     // Recovery may restore reset BARs. Only the COMMAND fence may write
     // after relocation.
     return (BOOLEAN)(bar0 != 0xFFFFFFFF && bar1 != 0xFFFFFFFF &&
@@ -1018,10 +1021,12 @@ static ULONG NvmeAccessPciPorts(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Offset,
         break;
     case PciPortFence:
     case PciPortWrite:
+    case PciPortClearIntx:
         refused = (BOOLEAN)(!NvmePciIdentity(DevExt, FALSE) ||
-                            (Operation == PciPortWrite && !NvmePciPortWriteMatches(DevExt)));
+                            (Operation != PciPortFence &&
+                             !NvmePciPortWriteMatches(DevExt, (BOOLEAN)(Operation == PciPortClearIntx))));
         if (refused) {
-            Value = FALSE;
+            Value = Operation == PciPortClearIntx ? 0xFFFF : FALSE;
             break;
         }
         PciSelect(DevExt->BusNumber, DevExt->SlotNumber, Offset);
@@ -1032,6 +1037,14 @@ static ULONG NvmeAccessPciPorts(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Offset,
                 command = ScsiPortReadPortUshort(word);
             }
             Value = (command != 0xFFFF && !(command & PCI_ENABLE_BUS_MASTER));
+        } else if (Operation == PciPortClearIntx) {
+            USHORT command = ScsiPortReadPortUshort(word);
+            if (command != 0xFFFF && (command & PCI_INTERRUPT_DISABLE)) {
+                // The adjacent PCI Status word has RW1C bits.
+                ScsiPortWritePortUshort(word, (USHORT)(command & ~PCI_INTERRUPT_DISABLE));
+                command = ScsiPortReadPortUshort(word);
+            }
+            Value = command;
         } else {
             if (Width == sizeof(USHORT)) ScsiPortWritePortUshort(word, (USHORT)Value);
             else ScsiPortWritePortUlong(data, Value);
@@ -1058,10 +1071,17 @@ static ULONG NvmeAccessPciPorts(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Offset,
 
 BOOLEAN NvmeProbeRecoveryPci(IN PHW_DEVICE_EXTENSION DevExt)
 {
-    return (BOOLEAN)(NvmeAccessPciPorts(DevExt, PCI_VENDOR_ID_OFFSET, sizeof(ULONG), PciPortRead, 0) ==
+    return (BOOLEAN)((DevExt->HpPciBar0 & 0xFFFFFFF0) != 0 && DevExt->HpPciBar0 != 0xFFFFFFFF &&
+                     NvmeAccessPciPorts(DevExt, PCI_VENDOR_ID_OFFSET, sizeof(ULONG), PciPortRead, 0) ==
                      (((ULONG)DevExt->DeviceId << 16) | DevExt->VendorId) &&
                      NvmeAccessPciPorts(DevExt, PCI_BASE_ADDRESS_0, sizeof(ULONG), PciPortRead, 0) ==
                      DevExt->HpPciBar0);
+}
+
+USHORT NvmeClearIntxViaPorts9x(IN PHW_DEVICE_EXTENSION DevExt)
+{
+    if (!DevExt->HpPciViaPorts) return 0xFFFF;
+    return (USHORT)NvmeAccessPciPorts(DevExt, PCI_COMMAND_OFFSET, sizeof(USHORT), PciPortClearIntx, 0);
 }
 #endif
 

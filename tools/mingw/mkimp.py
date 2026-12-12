@@ -9,7 +9,9 @@ def nm(*a):
 syms = set(p[1] for p in (l.split() for l in nm("-u").splitlines()) if len(p) == 2 and p[0] == "U")
 syms -= set(p[2] for p in (l.split() for l in nm("--defined-only").splitlines()) if len(p) == 3)
 HAL = {"KeGetCurrentIrql", "KfAcquireSpinLock", "KfReleaseSpinLock", "KfRaiseIrql", "KfLowerIrql",
-       "KeStallExecutionProcessor", "KeQueryPerformanceCounter"}
+       "KeStallExecutionProcessor", "KeQueryPerformanceCounter",
+       "READ_PORT_UCHAR", "READ_PORT_USHORT", "READ_PORT_ULONG",
+       "WRITE_PORT_UCHAR", "WRITE_PORT_USHORT", "WRITE_PORT_ULONG"}
 names = {"scsiport": "SCSIPORT.SYS", "hal": "hal.dll", "ntoskrnl": "ntoskrnl.exe"}
 dlls = {k: [] for k in names}
 for s in sorted(syms):

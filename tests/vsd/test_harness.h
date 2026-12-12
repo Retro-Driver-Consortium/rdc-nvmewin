@@ -10,8 +10,8 @@
  * commit 044021d0178de83f8c6b0818bc3aa1ecc10cc2f5), its CHECK alone.
  */
 
-#ifndef NVMENT_TEST_HARNESS_H
-#define NVMENT_TEST_HARNESS_H
+#ifndef NVMEWIN_TEST_HARNESS_H
+#define NVMEWIN_TEST_HARNESS_H
 
 #include <stdio.h>
 

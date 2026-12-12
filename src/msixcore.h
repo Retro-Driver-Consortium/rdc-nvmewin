@@ -3,11 +3,10 @@
  * msixcore.h - MSI-X / MSI for SCSI miniports (ScsiPort) on Windows NT 3.1
  * (with an MPS HAL patched by NTCPUPAE 1.0), 3.5x, 4.0, 2000, XP and
  * Server 2003 (x86 and x64): the device's message is sent to
- * the IDT vector ScsiPort already connected for the device's INTx line, so
- * the miniport's HwInterrupt runs unchanged; MSI-X first, then MSI, then
- * the INTx line again, then the driver's own Fast Polling.
+ * the IDT vector ScsiPort connected for the device's line or a claimed ISA
+ * interrupt. The miniport's HwInterrupt runs unchanged.
  *
- * Derived from msi4nt 1.0.0 (rdc-lib-msi4nt, src/include/msi4nt.h,
+ * Derived from msi4nt 1.1.0 (rdc-lib-msi4nt, src/include/msi4nt.h,
  * https://github.com/Retro-Driver-Consortium/rdc-lib-msi4nt),
  * Copyright (c) 2026 Retro Driver Consortium. Original author: Yeo Kheng
  * Meng. Licensed under the Mozilla Public License 2.0; the text is in
@@ -22,15 +21,17 @@
  * check (MsgIrqpIdtVector, MsgIrqpVectorIsApic, MsgIrqpHighAgrees) and the
  * local APIC check (MsgIrqpApicBaseUsable).
  * Modified by ages2001 (2026): no interrupt connect of its own (ScsiPort
- * owns the interrupt object), no ISA-claim or helper paths, the target CPU
- * is the one that arms, configuration access and the table mapping come
- * from the miniport, GCC and MSVC forms of the CPU instructions, and the
- * disarm that gives the line back clears Interrupt Disable again.
+ * owns the interrupt object used for I/O). The adaptation includes the
+ * ISA-claim paths in msiisa.h and the msi4nt 1.1.0 own-line rule here
+ * (MsixOwnLineAllowed). The target CPU is in the line's affinity.
+ * Configuration access and the table mapping come from the miniport.
+ * The CPU instructions have GCC and MSVC forms, and the disarm that
+ * gives the line back clears Interrupt Disable again.
  *
  * Use: fill MSIX_STATE.Io (configuration read and write of the function),
  * call MsixProbe once (HwFindAdapter), MsixArm when the HBA is set up
  * (HwInitialize, after a reset or resume), MsixFallBack when interrupts
- * do not arrive (the next step is INTx; after that the driver polls).
+ * do not arrive (INTx if connected, then Fast Polling).
  */
 
 #ifndef _MSIXCORE_TYPES_
@@ -61,6 +62,7 @@
 #define MSIX_MSIX_ENABLE        0x8000
 #define MSIX_VCTRL_MASK         0x00000001UL
 #define MSIX_MIN_APIC_VECTOR    0x50
+#define MSIX_DEFERRED_LIMIT_USEC (100UL * 100000UL) /* 100 watchdog ticks */
 
 typedef BOOLEAN (*MSIX_CFG_ACCESS)(PVOID Context, ULONG Offset, PVOID Buffer, ULONG Length);
 
@@ -89,15 +91,24 @@ typedef struct _MSIX_STATE {
     ULONG IdtVector;
     ULONG Irql;
     BOOLEAN LineUsable;
+#if !defined(NVMEWIN_W9X)
+    ULONG_PTR Affinity;         /* 0 = unknown */
+    ULONG (*CurrentCpu)(VOID);
+    BOOLEAN NoLine;             /* the INTx line must stay quiet */
+#endif
     /* now */
     ULONG Mode;                 /* MSIX_MODE_* */
     ULONG Wanted;               /* the best mode left to try */
     ULONG ApicId;
+#if !defined(NVMEWIN_W9X)
+    ULONG ArmedAddress;
+    ULONG ArmedData;
+    BOOLEAN Deferred;           /* waiting for a target in Affinity */
+#endif
     PUCHAR Lapic;               /* local APIC registers, when mapped */
     BOOLEAN HoldMasked;         /* MSI-X: arm with entry 0 masked, MsixUnmask later */
-    /* the functions with an interrupt pin seen by MsixLineSharedMap, looked
-       at again by MsixPeersMoved (2000 and later: ACPI may route a function
-       to another line when it is started, after this one took messages) */
+#if defined(NVMEWIN_W9X)
+    /* Preserve the pre-MSI-merge layout in the 9x device extension. */
     MSIX_CFG_OTHER PeerRead;
     PVOID PeerContext;
     ULONG PeerBdf[32];          /* bus << 16 | device << 8 | function */
@@ -105,6 +116,12 @@ typedef struct _MSIX_STATE {
     ULONG PeerCalls;
     UCHAR OwnLine;
     BOOLEAN PeerNoRecheck;      /* NT 3.x/4.0: lines do not move */
+#else
+    BOOLEAN SharedOk;           /* opted into using a shared PCI line */
+    volatile ULONG TargetApicId;
+    volatile BOOLEAN TargetKnown;
+    ULONG DeferredUsec;
+#endif
 } MSIX_STATE, *PMSIX_STATE;
 
 #endif /* _MSIXCORE_TYPES_ */
@@ -113,6 +130,8 @@ typedef struct _MSIX_STATE {
    .c files); the code goes into the one .c file that includes it without */
 #if !defined(MSIXCORE_TYPES_ONLY) && !defined(_MSIXCORE_H_)
 #define _MSIXCORE_H_
+
+typedef VOID (*MSIX_INT_MASK)(PVOID Context, BOOLEAN Masked);
 
 static BOOLEAN MsixRead8(PMSIX_STATE S, ULONG Off, UCHAR *V) { return S->Read(S->Context, Off, V, 1); }
 static BOOLEAN MsixRead16(PMSIX_STATE S, ULONG Off, USHORT *V) { return S->Read(S->Context, Off, V, 2); }
@@ -134,7 +153,12 @@ static VOID MsixMmioWrite(volatile ULONG *Register, ULONG Value)
 
 /* ---- CPU: local APIC base MSR, initial APIC ID ---- */
 
-#if defined(__GNUC__)
+#if defined(MSIXCORE_HOST_TEST)
+extern ULONG MsixApicBaseLow(VOID);
+extern ULONG MsixApicBaseHigh(VOID);
+extern ULONG MsixCpuidApicId(VOID);
+extern BOOLEAN MsixCpuHasApic(VOID);
+#elif defined(__GNUC__)
 static ULONG MsixApicBaseLow(VOID)
 {
     ULONG lo, hi;
@@ -169,7 +193,10 @@ static BOOLEAN MsixCpuHasApic(VOID)
     return (BOOLEAN)((d >> 9) & 1);
 }
 #elif defined(_M_AMD64) || defined(_M_X64)
-#include <intrin.h>
+/* The WDK compiler provides these even without the CRT intrin.h. */
+unsigned __int64 __readmsr(unsigned long Register);
+void __cpuid(int CpuInfo[4], int Function);
+#pragma intrinsic(__readmsr, __cpuid)
 static ULONG MsixApicBaseLow(VOID) { return (ULONG)__readmsr(0x1B); }
 static ULONG MsixApicBaseHigh(VOID) { return (ULONG)(__readmsr(0x1B) >> 32); }
 static ULONG MsixCpuidApicId(VOID) { int r[4]; __cpuid(r, 1); return ((ULONG)r[1]) >> 24; }
@@ -311,12 +338,14 @@ static BOOLEAN MsixCommandBits(PMSIX_STATE S, USHORT Set, USHORT Clear)
 static BOOLEAN MsixProbeIntd(PMSIX_STATE S)
 {
     USHORT cmd, back;
-    if (!MsixRead16(S, MSIX_CFG_COMMAND, &cmd)) return FALSE;
+    BOOLEAN works;
+
+    if (!MsixRead16(S, MSIX_CFG_COMMAND, &cmd) || cmd == 0xFFFF) return FALSE;
     if (cmd & MSIX_CMD_INTD) return TRUE;
-    if (!MsixWrite16(S, MSIX_CFG_COMMAND, (USHORT)(cmd | MSIX_CMD_INTD)) ||
-        !MsixRead16(S, MSIX_CFG_COMMAND, &back)) return FALSE;
-    MsixWrite16(S, MSIX_CFG_COMMAND, cmd);          /* INTx stays on until an arm */
-    return (BOOLEAN)((back & MSIX_CMD_INTD) != 0);
+    if (!MsixWrite16(S, MSIX_CFG_COMMAND, (USHORT)(cmd | MSIX_CMD_INTD))) return FALSE;
+    works = (BOOLEAN)(MsixRead16(S, MSIX_CFG_COMMAND, &back) && back != 0xFFFF && (back & MSIX_CMD_INTD));
+    /* Restore the original command even when reading the probe failed. */
+    return (BOOLEAN)(MsixWrite16(S, MSIX_CFG_COMMAND, cmd) && works);
 }
 
 static BOOLEAN MsixInD0(PMSIX_STATE S)
@@ -360,6 +389,16 @@ static BOOLEAN MsixDisarmMsix(PMSIX_STATE S)
         MsixMmioWrite(&S->Table[3], MsixMmioRead(&S->Table[3]) | MSIX_VCTRL_MASK);
     }
     return TRUE;
+}
+
+/* A failed config read does not tell us MSI-X is off. Retain the mode
+   until it is safe to use the controller's INTMS/INTMC registers. */
+static BOOLEAN MsixEnsureMsixOff(PMSIX_STATE S)
+{
+    USHORT ctl;
+
+    if (!MsixRead16(S, S->MsixCap + 2UL, &ctl)) return FALSE;
+    return (BOOLEAN)(ctl == 0xFFFF || !(ctl & MSIX_MSIX_ENABLE) || MsixDisarmMsix(S));
 }
 
 /* ---- arm (msi4nt MsgIrqpMsiArm, MsgIrqpMsixArm) ---- */
@@ -436,63 +475,79 @@ static BOOLEAN MsixArmMsix(PMSIX_STATE S, ULONG Address, ULONG Data)
    firmware's IRQ), so functions on one I/O APIC input do not look alike
    there. Map (NT 3.x/4.0 builds: HalGetInterruptVector) turns such a
    number into the system vector, and the vectors are compared instead;
-   NULL, or no vector for this function's own line, compares the lines. */
+   NULL compares both the raw level assigned by PnP and the original
+   firmware line. NT 3.x/4.0 pass the same line for both values. */
 
-static BOOLEAN MsixLineSharedMap(MSIX_CFG_OTHER Read, PVOID Context, ULONG OwnBus, ULONG OwnDevice,
-                                 ULONG OwnFunction, UCHAR Line, MSIX_LINE_MAP Map, PVOID MapContext,
-                                 PMSIX_STATE S)
+/* Advance through responding PCI functions, including every header type. */
+static BOOLEAN MsixPciPresent(const UCHAR *Header)
 {
-    UCHAR h[0x40];
-    ULONG bus, dev, fn, fns, own = 0;
+    return (BOOLEAN)(!(Header[0] == 0xFF && Header[1] == 0xFF) &&
+                     !(Header[0] == 0 && Header[1] == 0));
+}
 
-    if (Line == 0 || Line == 0xFF) return TRUE;     /* unknown: assume shared */
-    if (Map != NULL) own = Map(MapContext, OwnBus, Line);
-    if (S != NULL) {
-        S->PeerRead = Read;
-        S->PeerContext = Context;
-        S->PeerCount = 0;
-        S->OwnLine = Line;
-        S->PeerNoRecheck = (BOOLEAN)(Map != NULL);
-    }
-    for (bus = 0; bus < 256; bus++) {
-        for (dev = 0; dev < 32; dev++) {
-            fns = 1;
-            for (fn = 0; fn < fns; fn++) {
-                if (!Read(Context, bus, dev, fn, h)) {
-                    if (fn == 0) break;
-                    continue;
-                }
-                if ((h[0] == 0xFF && h[1] == 0xFF) || (h[0] == 0 && h[1] == 0)) {
-                    if (fn == 0) break;
-                    continue;
-                }
-                if (fn == 0 && (h[0x0E] & 0x80)) fns = 8;
-                if (bus == OwnBus && dev == OwnDevice && fn == OwnFunction) continue;
-                if ((h[0x0E] & 0x7F) != 0) continue;            /* bridges: their line is not theirs */
-                if (h[0x3D] == 0) continue;                     /* no pin */
-                if (S != NULL && S->PeerCount < 32) S->PeerBdf[S->PeerCount++] = (bus << 16) | (dev << 8) | fn;
-                if (h[0x3C] == 0 || h[0x3C] == 0xFF) continue;  /* no line */
-                /* a function with its decode off counts too: on 2000 and later
-                   it may just not be started yet, and its driver uses the line */
-                if (own != 0) {
-                    if (Map(MapContext, bus, h[0x3C]) != own) continue;      /* another input */
-                } else if (h[0x3C] != Line) {
-                    continue;                                   /* other line */
-                }
-                return TRUE;
-            }
+static BOOLEAN MsixNextPciFunction(MSIX_CFG_OTHER Read, PVOID Context, ULONG *Next,
+                                   ULONG *Bdf, PUCHAR Header)
+{
+    ULONG bdf, fn;
+    BOOLEAN present;
+
+    while (*Next < 256UL * 32 * 8) {
+        bdf = (*Next)++;
+        fn = bdf & 7;
+        present = (BOOLEAN)(Read(Context, bdf >> 8, (bdf >> 3) & 31, fn, Header) &&
+                            MsixPciPresent(Header));
+        if (fn == 0 && (!present || !(Header[0x0E] & 0x80))) *Next = (bdf | 7) + 1;
+        if (present) {
+            *Bdf = bdf;
+            return TRUE;
         }
     }
     return FALSE;
 }
 
-static BOOLEAN MsixLineShared(MSIX_CFG_OTHER Read, PVOID Context, ULONG OwnBus, ULONG OwnDevice,
-                              ULONG OwnFunction, UCHAR Line)
+static BOOLEAN MsixPciLine(PUCHAR Header)
 {
-    return MsixLineSharedMap(Read, Context, OwnBus, OwnDevice, OwnFunction, Line, NULL, NULL, NULL);
+    /* Endpoints, PCI bridges and CardBus bridges all have Line and Pin. */
+    return (BOOLEAN)((Header[0x0E] & 0x7F) <= 2 && Header[0x3D] != 0 &&
+                     Header[0x3C] != 0 && Header[0x3C] != 0xFF);
+}
+
+static BOOLEAN MsixPciSharesLine(PUCHAR Header, ULONG RawLevel, UCHAR FirmwareLine)
+{
+    return (BOOLEAN)(MsixPciLine(Header) && (Header[0x3C] == RawLevel || Header[0x3C] == FirmwareLine));
+}
+
+static BOOLEAN MsixLineSharedMap(MSIX_CFG_OTHER Read, PVOID Context, ULONG OwnBus, ULONG OwnDevice,
+                                 ULONG OwnFunction, ULONG RawLevel, UCHAR FirmwareLine,
+                                 MSIX_LINE_MAP Map, PVOID MapContext)
+{
+    UCHAR h[0x40];
+    ULONG next = 0, bdf, own = 0, ownBdf = (OwnBus << 8) | (OwnDevice << 3) | OwnFunction;
+    BOOLEAN ownRaw = (BOOLEAN)(RawLevel != 0 && RawLevel < 0xFF);
+    BOOLEAN ownFw = (BOOLEAN)(FirmwareLine != 0 && FirmwareLine != 0xFF);
+
+    if (!ownRaw && !ownFw) return TRUE;
+    if (Map != NULL) own = Map(MapContext, OwnBus, ownFw ? FirmwareLine : (UCHAR)RawLevel);
+    while (MsixNextPciFunction(Read, Context, &next, &bdf, h)) {
+        if (bdf == ownBdf) continue;
+        if (own != 0) {
+            if (MsixPciLine(h) && Map(MapContext, bdf >> 8, h[0x3C]) == own) return TRUE;
+        } else if (MsixPciSharesLine(h, RawLevel, FirmwareLine)) {
+            return TRUE;
+        }
+    }
+    return FALSE;
 }
 
 /* ---- the driver's calls ---- */
+
+#if (_WIN32_WINNT >= 0x500) || defined(MSIXCORE_HOST_TEST)
+static BOOLEAN MsixOwnLineAllowed(BOOLEAN NoLine, BOOLEAN SharedOk, BOOLEAN Exclusive, BOOLEAN ScanShared)
+{
+    BOOLEAN shared = (BOOLEAN)(!NoLine && !SharedOk && Exclusive && ScanShared);
+    return (BOOLEAN)(NoLine || SharedOk || (Exclusive && !shared));
+}
+#endif
 
 /* HwFindAdapter, PASSIVE_LEVEL: capabilities, Interrupt Disable, the line
    ScsiPort connected (SystemVector/Irql: the translated interrupt
@@ -511,40 +566,123 @@ static VOID MsixProbe(PMSIX_STATE S, ULONG SystemVector, ULONG Irql, BOOLEAN Amd
     base = MsixApicBaseLow();
     if (!MsixApicBaseUsable(base)) return;
     S->IntdCapable = MsixProbeIntd(S);
+    if (S->NoLine && !S->IntdCapable) return;
     if (S->MsixCap != 0 && S->Table != NULL && Allow == MSIX_MODE_MSIX) S->Wanted = MSIX_MODE_MSIX;
     else if (S->MsiCap != 0) S->Wanted = MSIX_MODE_MSI;
 }
 
-/* Where the HBA is set up (any IRQL, on the CPU the message will go to):
-   the best mode still wanted. Returns the mode in effect. */
+/* Where the HBA is set up (any IRQL): the best mode still wanted.
+   Returns the mode in effect. */
 static ULONG MsixArm(PMSIX_STATE S)
 {
-    ULONG address;
+    ULONG cpu;
+    BOOLEAN local = TRUE;
 
-    S->Mode = MSIX_MODE_NONE;
     if (S->Wanted == MSIX_MODE_NONE) return S->Mode;
-    S->ApicId = MsixCurrentApicId(S);
-    address = MsixAddress(S->ApicId);
+    if (S->Affinity != 0 && S->CurrentCpu != NULL) {
+        cpu = S->CurrentCpu();
+        local = (BOOLEAN)(cpu < sizeof(S->Affinity) * 8 && (S->Affinity & ((ULONG_PTR)1 << cpu)));
+    }
+    if (!local && !S->TargetKnown) {
+        S->Deferred = TRUE;
+        return S->Mode;
+    }
+    S->Deferred = FALSE;
+    S->DeferredUsec = 0;
+    if (local) {
+        S->ApicId = MsixCurrentApicId(S);
+        S->TargetApicId = S->ApicId;
+        S->TargetKnown = TRUE;
+    } else {
+        S->ApicId = S->TargetApicId;
+    }
+    S->ArmedAddress = MsixAddress(S->ApicId);
+    S->ArmedData = MsixData(S->IdtVector);
     if (S->Wanted == MSIX_MODE_MSIX) {
-        if (MsixArmMsix(S, address, MsixData(S->IdtVector))) {
-            S->Mode = MSIX_MODE_MSIX;
-            return S->Mode;
-        }
-        MsixDisarmMsix(S);
+        S->Mode = MSIX_MODE_MSIX; /* INTMS/INTMC are unsafe from the first enable write. */
+        if (MsixArmMsix(S, S->ArmedAddress, S->ArmedData)) return S->Mode;
+        S->HoldMasked = FALSE;
+        if (!MsixEnsureMsixOff(S)) return S->Mode;
+        S->Mode = MSIX_MODE_NONE;
         S->Wanted = (S->MsiCap != 0) ? MSIX_MODE_MSI : MSIX_MODE_NONE;
         if (S->Wanted == MSIX_MODE_NONE) {
-            MsixCommandBits(S, 0, MSIX_CMD_INTD);
+            if (!S->NoLine) MsixCommandBits(S, 0, MSIX_CMD_INTD);
             return S->Mode;
         }
     }
-    if (MsixArmMsi(S, address, MsixData(S->IdtVector))) {
+    if (MsixArmMsi(S, S->ArmedAddress, S->ArmedData)) {
         S->Mode = MSIX_MODE_MSI;
         return S->Mode;
     }
     MsixDisarmMsi(S);
     S->Wanted = MSIX_MODE_NONE;
-    MsixCommandBits(S, 0, MSIX_CMD_INTD);           /* the INTx line again */
+    if (!S->NoLine) MsixCommandBits(S, 0, MSIX_CMD_INTD);           /* the INTx line again */
     return S->Mode;
+}
+
+static BOOLEAN MsixDeferredExpired(PMSIX_STATE S, ULONG ElapsedUsec)
+{
+    if (!S->Deferred || S->TargetKnown) return FALSE;
+    if (ElapsedUsec < MSIX_DEFERRED_LIMIT_USEC - S->DeferredUsec) {
+        S->DeferredUsec += ElapsedUsec;
+        return FALSE;
+    }
+    S->Wanted = MSIX_MODE_NONE;
+    S->Deferred = FALSE;
+    S->DeferredUsec = 0;
+    return TRUE;
+}
+
+/* Check configuration state without touching the MSI-X table. */
+static BOOLEAN MsixStillArmed(PMSIX_STATE S)
+{
+    USHORT ctl, cmd, data;
+    ULONG addr, high, dataOff;
+
+    if (S->Mode == MSIX_MODE_MSIX) {
+        if (!MsixRead16(S, S->MsixCap + 2UL, &ctl) || ctl == 0xFFFF ||
+            (ctl & (MSIX_MSIX_ENABLE | MSIX_MSIX_FMASK)) != MSIX_MSIX_ENABLE) return FALSE;
+    } else if (S->Mode == MSIX_MODE_MSI) {
+        if (!MsixRead16(S, S->MsiCap + 2UL, &ctl) || ctl == 0xFFFF ||
+            (ctl & (MSIX_MSI_ENABLE | MSIX_MSI_MME_MASK)) != MSIX_MSI_ENABLE ||
+            (ctl & MSIX_MSI_64BIT) != (S->MsiControl & MSIX_MSI_64BIT)) return FALSE;
+        dataOff = S->MsiCap + ((ctl & MSIX_MSI_64BIT) ? 0x0CUL : 0x08UL);
+        if (!MsixRead32(S, S->MsiCap + 4UL, &addr) || addr != S->ArmedAddress ||
+            !MsixRead16(S, dataOff, &data) || data != (USHORT)S->ArmedData) return FALSE;
+        if ((ctl & MSIX_MSI_64BIT) &&
+            (!MsixRead32(S, S->MsiCap + 8UL, &high) || high != 0)) return FALSE;
+    } else {
+        return FALSE;
+    }
+    return (BOOLEAN)(!S->IntdCapable ||
+                     (MsixRead16(S, MSIX_CFG_COMMAND, &cmd) && cmd != 0xFFFF && (cmd & MSIX_CMD_INTD)));
+}
+
+static VOID MsixModeChanged(PMSIX_STATE S, ULONG OldMode, BOOLEAN Masked, MSIX_INT_MASK IntMask)
+{
+    if ((OldMode == MSIX_MODE_MSIX && S->Mode != MSIX_MODE_MSIX) ||
+        (OldMode == MSIX_MODE_NONE && S->Mode == MSIX_MODE_MSI)) {
+        IntMask(S->Context, Masked);
+    }
+}
+
+static BOOLEAN MsixResync(PMSIX_STATE S, BOOLEAN Masked, MSIX_INT_MASK IntMask)
+{
+    ULONG oldMode = S->Mode;
+
+    if (oldMode == MSIX_MODE_NONE || MsixStillArmed(S)) return FALSE;
+    if (oldMode == MSIX_MODE_MSIX && !MsixEnsureMsixOff(S)) return FALSE;
+    S->Mode = MSIX_MODE_NONE;
+    MsixModeChanged(S, oldMode, Masked, IntMask);
+    return TRUE;
+}
+
+static BOOLEAN MsixWatchdogMissed(ULONG Mode, BOOLEAN Found, ULONG Entries, PULONG LastEntries)
+{
+    BOOLEAN moved = (BOOLEAN)(Entries != *LastEntries);
+
+    *LastEntries = Entries;
+    return (BOOLEAN)(Found && (Mode == MSIX_MODE_NONE || !moved));
 }
 
 /* Messages did not arrive: the next mode down (MSI-X -> MSI -> INTx).
@@ -552,54 +690,40 @@ static ULONG MsixArm(PMSIX_STATE S)
 static BOOLEAN MsixFallBack(PMSIX_STATE S)
 {
     if (S->Mode == MSIX_MODE_MSIX) {
-        MsixDisarmMsix(S);
-        S->Wanted = (S->MsiCap != 0) ? MSIX_MODE_MSI : MSIX_MODE_NONE;
+        if (!MsixEnsureMsixOff(S)) return TRUE;
+        if (S->Wanted != MSIX_MODE_NONE)
+            S->Wanted = (S->MsiCap != 0) ? MSIX_MODE_MSI : MSIX_MODE_NONE;
     } else if (S->Mode == MSIX_MODE_MSI) {
         MsixDisarmMsi(S);
         S->Wanted = MSIX_MODE_NONE;
     }
     S->Mode = MSIX_MODE_NONE;
     if (S->Wanted != MSIX_MODE_NONE && MsixArm(S) != MSIX_MODE_NONE) return TRUE;
-    MsixCommandBits(S, 0, MSIX_CMD_INTD);
-    return FALSE;
-}
-
-/* HwTimer (any IRQL): every 64th call, TRUE when a function recorded by
-   MsixLineSharedMap now has this function's line (2000 and later: ACPI
-   routes a function when PnP starts it, which may be after this one took
-   messages). The caller then goes back to the line (MsixToIntx). */
-static BOOLEAN MsixPeersMoved(PMSIX_STATE S)
-{
-    UCHAR h[0x40];
-    ULONG i;
-
-    if (S->Mode == MSIX_MODE_NONE || S->PeerRead == NULL || S->PeerNoRecheck) return FALSE;
-    if ((++S->PeerCalls & 63) != 0) return FALSE;
-    for (i = 0; i < S->PeerCount; i++) {
-        ULONG b = S->PeerBdf[i];
-        if (!S->PeerRead(S->PeerContext, b >> 16, (b >> 8) & 0xFF, b & 0xFF, h)) continue;
-        if (h[0x3D] != 0 && h[0x3C] == S->OwnLine) return TRUE;
-    }
+    if (!S->NoLine) MsixCommandBits(S, 0, MSIX_CMD_INTD);
     return FALSE;
 }
 
 /* Back to the INTx line from MSI-X or MSI, for good */
 static VOID MsixToIntx(PMSIX_STATE S)
 {
-    if (S->Mode == MSIX_MODE_MSIX) MsixDisarmMsix(S);
-    else if (S->Mode == MSIX_MODE_MSI) MsixDisarmMsi(S);
-    S->Mode = MSIX_MODE_NONE;
     S->Wanted = MSIX_MODE_NONE;
-    MsixCommandBits(S, 0, MSIX_CMD_INTD);
+    S->Deferred = FALSE;
+    S->DeferredUsec = 0;
+    if (S->Mode == MSIX_MODE_MSIX) {
+        if (!MsixEnsureMsixOff(S)) return;
+    } else if (S->Mode == MSIX_MODE_MSI) MsixDisarmMsi(S);
+    S->Mode = MSIX_MODE_NONE;
+    if (!S->NoLine) MsixCommandBits(S, 0, MSIX_CMD_INTD);
 }
 
-/* MSI-X armed with HoldMasked: entry 0 unmasked (memory access only, any
-   IRQL). A device that is set up before its interrupt is connected
-   (queues created in HwFindAdapter) gets MSI-X enabled first, so that it
-   binds its queues' vectors while messages cannot yet be sent. */
+/* MSI-X armed with HoldMasked: entry 0 unmasked (any IRQL). A device
+   set up before its interrupt is connected (queues created in HwFindAdapter)
+   gets MSI-X enabled first, so that it binds its queues' vectors while
+   messages cannot yet be sent. */
 static VOID MsixUnmask(PMSIX_STATE S)
 {
     if (S->Mode == MSIX_MODE_MSIX && S->Table != NULL) {
+        if (S->IntdCapable) MsixCommandBits(S, MSIX_CMD_INTD, 0);
         MsixMmioWrite(&S->Table[3], MsixMmioRead(&S->Table[3]) & ~MSIX_VCTRL_MASK);
         (VOID)MsixMmioRead(&S->Table[3]);
     }
@@ -609,10 +733,13 @@ static VOID MsixUnmask(PMSIX_STATE S)
 /* Shutdown, power-down, removal: messages off, the line back */
 static VOID MsixDisarm(PMSIX_STATE S)
 {
-    if (S->Mode == MSIX_MODE_MSIX) MsixDisarmMsix(S);
-    else if (S->Mode == MSIX_MODE_MSI) MsixDisarmMsi(S);
-    if (S->Mode != MSIX_MODE_NONE) MsixCommandBits(S, 0, MSIX_CMD_INTD);
+    if (S->Mode == MSIX_MODE_MSIX) {
+        if (!MsixEnsureMsixOff(S)) return;
+    } else if (S->Mode == MSIX_MODE_MSI) MsixDisarmMsi(S);
+    if (S->Mode != MSIX_MODE_NONE && !S->NoLine) MsixCommandBits(S, 0, MSIX_CMD_INTD);
     S->Mode = MSIX_MODE_NONE;
+    S->Deferred = FALSE;
+    S->DeferredUsec = 0;
 }
 
 static const char *MsixModeName(ULONG Mode)

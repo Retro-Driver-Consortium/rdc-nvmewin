@@ -247,6 +247,100 @@ static BOOLEAN ScsiVpdDone(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOC
     return ScsiSuccess(DevExt, Srb);
 }
 
+#ifdef NVMEWIN_W9X
+static VOID NvmeBuildInfo9x(IN PHW_DEVICE_EXTENSION DevExt, OUT PNVMEWIN_INFO info, IN ULONG Length)
+{
+    ULONG size = NvmeInfoSize9x(Length);
+    ULONG l;
+
+    if (size == 0) return;
+    memset(info, 0, size);
+    if (size >= NVMEWIN_INFO_SIZE_QUEUES) {
+        info->IoQueues = DevExt->IoQueueCount;
+        info->IoQueueEntries = DevExt->IoQueue.QueueSize;
+    }
+    if (size >= NVMEWIN_INFO_SIZE_C1) info->SrbSizes = DevExt->SrbSizes;
+    if (size >= sizeof(*info)) info->SplitStats = DevExt->SplitStats;
+    info->Version = NVMEWIN_DRIVER_VERSION;
+    info->NvmeVersion = DevExt->Version;
+    info->Flags = (DevExt->PollMode ? NVMEWIN_INFO_POLLING : 0) |
+                  (DevExt->Stopped ? NVMEWIN_INFO_POWERED_DOWN : 0) |
+                  (DevExt->VwcEnabled ? NVMEWIN_INFO_VWC : 0) |
+                  (DevExt->TrimEnable ? NVMEWIN_INFO_TRIM_MODE : 0) |
+                  (DevExt->ApstOn ? NVMEWIN_INFO_APST : 0) |
+                  (DevExt->HmbOn ? NVMEWIN_INFO_HMB : 0);
+    info->Flags |= ((ULONG)DevExt->PollWhy << NVMEWIN_INFO_POLL_WHY_SHIFT) & NVMEWIN_INFO_POLL_WHY_MASK;
+    info->LunCount = DevExt->LunCount;
+    info->PowerState = DevExt->PowerState;
+    info->MaxTransfer = DevExt->MaxTransferSizeBytes;
+    info->QueueDepthMax = DevExt->MaxQueueDepthReached;
+    info->InterruptCount = DevExt->InterruptCount;
+    for (l = 0; l < NVMEWIN_INFO_LUNS; l++) {
+        info->NamespaceId[l] = DevExt->Luns[l].NamespaceId;
+        info->BlockSize[l] = DevExt->Luns[l].BlockSize;
+        info->SizeInBlocks[l] = DevExt->Luns[l].SizeInBlocks;
+    }
+}
+
+BOOLEAN ScsiDiagnostic9x(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb)
+{
+    UCHAR data[NVME_DIAG_SPLIT_SIZE];
+    ULONG lun = NVME_LUN_INDEX(Srb), length, responseLength;
+    BOOLEAN readBuffer = (BOOLEAN)(Srb->Cdb[0] == NVME_DIAG_READ_BUFFER);
+
+    if (DevExt->Replaced || DevExt->HpOffline || Srb->PathId != 0 ||
+        Srb->TargetId >= NVMEWIN_TARGETS || Srb->Lun >= NVMEWIN_LUNS_PER_TARGET ||
+        lun >= DevExt->LunCount || DevExt->Luns[lun].NamespaceId == 0) {
+        Srb->DataTransferLength = 0;
+        return ScsiError(DevExt, Srb, SRB_STATUS_SELECTION_TIMEOUT);
+    }
+
+    responseLength = readBuffer ? NVME_DIAG_SPLIT_SIZE : NVME_DIAG_ID_SIZE;
+    length = NvmeDiagLength9x(Srb->Cdb, Srb->CdbLength,
+        (Srb->SrbFlags & (SRB_FLAGS_DATA_IN | SRB_FLAGS_DATA_OUT)) == SRB_FLAGS_DATA_IN,
+        Srb->DataBuffer != NULL, Srb->DataTransferLength, responseLength);
+    if (length == NVME_DIAG_REFUSE) {
+        Srb->DataTransferLength = 0;
+        ScsiSetSense(DevExt, Srb, SCSI_SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD_IN_CDB, 0);
+        return ScsiError(DevExt, Srb, Srb->SrbStatus);
+    }
+
+    memset(data, 0, sizeof(data));
+    if (readBuffer) {
+        NVMEWIN_INFO info;
+        NvmeBuildInfo9x(DevExt, &info, sizeof(info));
+        NvmeDiagSignature9x(data);
+        NvmeDiagPut32(data + 8, NVME_DIAG_VERSION);
+        NvmeDiagPut32(data + 12, length >= NVME_DIAG_SPLIT_SIZE ? NVME_DIAG_SPLIT_SIZE : NVME_DIAG_SIZE);
+        NvmeDiagPut32(data + NVME_DIAG_MAX_TRANSFER, info.MaxTransfer);
+        NvmeDiagPut32(data + NVME_DIAG_FLAGS, info.Flags);
+        NvmeDiagPut32(data + NVME_DIAG_POLL_WHY, DevExt->PollWhy);
+        NvmeDiagPut32(data + NVME_DIAG_INTERRUPTS, info.InterruptCount);
+        NvmeDiagPut32(data + NVME_DIAG_IO_QUEUES, info.IoQueues);
+        NvmeDiagPut32(data + NVME_DIAG_IO_ENTRIES, info.IoQueueEntries);
+        NvmeDiagPut32(data + NVME_DIAG_LARGEST_SRB, info.SrbSizes.LargestSrb);
+        NvmeDiagPut32(data + NVME_DIAG_SMALL_SRBS, info.SrbSizes.SmallSrbs);
+        NvmeDiagPut32(data + NVME_DIAG_LARGE_SRBS, info.SrbSizes.LargeSrbs);
+        NvmeDiagPut32(data + NVME_DIAG_REJECTED_SRBS, info.SrbSizes.LimitRejectedSrbs);
+        NvmeDiagPut32(data + NVME_DIAG_END, NVME_DIAG_END_MARKER);
+        if (length >= NVME_DIAG_SPLIT_SIZE) {
+            NvmeDiagPut32(data + NVME_DIAG_SPLIT_SRBS, info.SplitStats.SplitSrbs);
+            NvmeDiagPut32(data + NVME_DIAG_SPLIT_CHILDREN, info.SplitStats.SplitChildrenIssued);
+            NvmeDiagPut32(data + NVME_DIAG_SPLIT_END, NVME_DIAG_END_MARKER);
+        } else if (length > NVME_DIAG_SIZE) {
+            length = NVME_DIAG_SIZE;
+        }
+    } else {
+        NvmeDiagIdentity9x(data, DevExt->BusNumber, DevExt->SlotNumber);
+    }
+    if (length != 0) memcpy(Srb->DataBuffer, data, length);
+    Srb->DataTransferLength = length;
+    DevExt->Luns[lun].SensePending = FALSE;
+    Srb->ScsiStatus = SCSISTAT_GOOD;
+    return ScsiSuccess(DevExt, Srb);
+}
+#endif
+
 //
 // ScsiHandleInquiry - Handle SCSI INQUIRY command
 //
@@ -289,6 +383,10 @@ BOOLEAN ScsiHandleInquiry(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK
                 inquiryData[3] = 0x05;
                 inquiryData[8] = 0xB2;  // Supported page: 0xB2 (Logical Block Provisioning)
             }
+#ifdef NVMEWIN_W9X
+            inquiryData[4 + inquiryData[3]] = NVME_DIAG_VPD;
+            inquiryData[3]++;
+#endif
 
             return ScsiVpdDone(DevExt, Srb, inquiryData, 4 + inquiryData[3]);
         } else if (pageCode == 0x80) {
@@ -308,13 +406,14 @@ BOOLEAN ScsiHandleInquiry(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK
         } else if (pageCode == 0xB0) {
             // VPD page 0xB0: Block Limits (SBC-3)
             ULONG maxTransferBlocks;
+#ifdef NVMEWIN_W9X
+            ULONG transferBytes = NvmePortTransferLimit9x(DevExt);
+#else
+            ULONG transferBytes = DevExt->MaxTransferSizeBytes;
+#endif
 
-            // Calculate maximum transfer length in blocks
-            if (lun->BlockSize > 0) {
-                maxTransferBlocks = DevExt->MaxTransferSizeBytes >> lun->BlockShift;
-            } else {
-                maxTransferBlocks = DevExt->MaxTransferSizeBytes / 512;  // Assume 512 if not initialized
-            }
+            // Assume 512-byte blocks if the LUN is not initialized.
+            maxTransferBlocks = transferBytes >> (lun->BlockSize > 0 ? lun->BlockShift : 9);
 
             inquiryData[0] = 0x00;  // Peripheral Device Type: Direct access
             inquiryData[1] = 0xB0;  // Page Code: Block Limits
@@ -627,6 +726,12 @@ BOOLEAN ScsiHandleReadWrite(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLO
     ULONG count;
     BOOLEAN isWrite, fua;
     int rc;
+#ifdef NVMEWIN_W9X
+    ULONG transferLimit = NvmePortTransferLimit9x(DevExt);
+    BOOLEAN ordered = (BOOLEAN)(!DevExt->HpSerialize &&
+        (Srb->SrbFlags & SRB_FLAGS_QUEUE_ACTION_ENABLE) &&
+        Srb->QueueAction == SRB_ORDERED_QUEUE_TAG_REQUEST);
+#endif
 
     // A namespace that was not identified has no capacity: not ready,
     // never busy (a busy answer would be retried for ever at boot)
@@ -646,6 +751,12 @@ BOOLEAN ScsiHandleReadWrite(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLO
         return ScsiError(DevExt, Srb, Srb->SrbStatus);
     }
 
+#ifdef NVMEWIN_W9X
+    if (Srb->DataTransferLength > transferLimit) {
+        NvmeDiagRejected9x(&DevExt->SrbSizes);
+        ScsiDebugPrint(0, "RDC NVMe driver for Windows: Buffer size %u exceeds port limit %u - rejecting\n",
+                       Srb->DataTransferLength, transferLimit);
+#else
     // Validate transfer size against MDTS
     if (Srb->DataTransferLength > DevExt->MaxTransferSizeBytes) {
         ScsiDebugPrint(0, "RDC NVMe driver for Windows: Buffer size %u exceeds MDTS limit %u - rejecting\n",
@@ -653,6 +764,7 @@ BOOLEAN ScsiHandleReadWrite(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLO
 #ifdef NVMEWIN_DBG
         ScsiDebugPrint(0, "RDC NVMe driver for Windows: Buffer size %u exceeds MDTS limit %u - rejecting\n",
                        Srb->DataTransferLength, DevExt->MaxTransferSizeBytes);
+#endif
 #endif
         DevExt->RejectedRequests++;        
         return ScsiError(DevExt, Srb, SRB_STATUS_INVALID_REQUEST);
@@ -677,6 +789,27 @@ BOOLEAN ScsiHandleReadWrite(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLO
         (Srb->QueueAction == SRB_HEAD_OF_QUEUE_TAG_REQUEST)) {
         ScsiDebugPrint(0, "RDC NVMe driver for Windows: HEAD_OF_QUEUE tag - treating as SIMPLE (no HW priority support)\n");
     }
+#endif
+
+#ifdef NVMEWIN_W9X
+    if (DevExt->SplitEnabled &&
+        ((ordered && DevExt->IoQueue.QueueSize == 2) ||
+         count > (DevExt->MaxTransferSizeBytes >> lun->BlockShift) ||
+         (((ULONG_PTR)Srb->DataBuffer & 3) != 0 &&
+          count > ((NVMEWIN_XBOUNCE_PAGES << NVME_PAGE_SHIFT) >> lun->BlockShift)))) {
+        if (Srb->DataBuffer == NULL || count > (Srb->DataTransferLength >> lun->BlockShift)) {
+            rc = -1;
+        } else {
+            rc = NvmeSubmitSplit9x(DevExt, Srb, lba, count, isWrite, fua, ordered);
+        }
+        if (rc > 0) return ScsiPending(DevExt, Srb, 0);
+        if (lun->NonTaggedInFlight == Srb) lun->NonTaggedInFlight = NULL;
+        if (rc == 0) return ScsiBusy(DevExt, Srb);
+        DevExt->RejectedRequests++;
+        return ScsiError(DevExt, Srb, SRB_STATUS_INVALID_REQUEST);
+    }
+    if (Srb->DataTransferLength > DevExt->MaxTransferSizeBytes)
+        Srb->DataTransferLength = count << lun->BlockShift;
 #endif
 
     // For ORDERED tags, submit a Flush command first to drain all prior operations
@@ -717,6 +850,9 @@ BOOLEAN ScsiHandleReadWrite(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLO
     memset(&nvmeCmd, 0, sizeof(NVME_COMMAND));
     rc = NvmeBuildReadWriteCommand(DevExt, Srb, &nvmeCmd, commandId);
     if (rc <=0) {
+#ifdef NVMEWIN_W9X
+        if (rc < 0) return TRUE; // builder already completed the SRB
+#endif
         // most likely couldnt get memory for PRP list
         NvmeFreeSrbPages(DevExt, srbExt);
         
@@ -1806,6 +1942,13 @@ BOOLEAN HandleIO_NVMEWIN(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK 
 #ifdef NVMEWIN_DBG
             ScsiDebugPrint(0, "RDC NVMe driver for Windows: QUERY_INFO\n");
 #endif
+#ifdef NVMEWIN_W9X
+            if (Srb->DataTransferLength >= sizeof(SRB_IO_CONTROL)) {
+                ULONG length = Srb->DataTransferLength - sizeof(SRB_IO_CONTROL);
+                if (length > srbControl->Length) length = srbControl->Length;
+                NvmeBuildInfo9x(DevExt, (PNVMEWIN_INFO)(srbControl + 1), length);
+            }
+#else
             // Optional NVMEWIN_INFO after the header (older callers send none)
             if (srbControl->Length >= NVMEWIN_INFO_SIZE_V1 &&
                 Srb->DataTransferLength >= sizeof(SRB_IO_CONTROL) + NVMEWIN_INFO_SIZE_V1) {
@@ -1838,6 +1981,7 @@ BOOLEAN HandleIO_NVMEWIN(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK 
                     info->SizeInBlocks[l] = DevExt->Luns[l].SizeInBlocks;
                 }
             }
+#endif
             srbControl->ReturnCode = 0;  // Success
             Srb->SrbStatus = SRB_STATUS_SUCCESS;
             return TRUE;

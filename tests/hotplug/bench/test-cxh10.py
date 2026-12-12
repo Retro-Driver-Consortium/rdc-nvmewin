@@ -23,14 +23,15 @@ if compiler is None:
 gcc = Path(compiler).resolve()
 OUT.mkdir(parents=True, exist_ok=True)
 cmd = (SRC / "nvmecmd.c").read_text()
+cpl = (SRC / "nvmecpl.c").read_text()
 main = (SRC / "nvmemain.c").read_text()
 satl = (SRC / "nvmesatl.c").read_text()
 util = (SRC / "nvmeutil.c").read_text()
-header = (SRC / "nvment.h").read_text()
+header = (SRC / "nvmewin.h").read_text()
 
 
 def extract(source, name):
-    signature = re.search(r"(?m)^(?:static )?(?:BOOLEAN|VOID|ULONG|USHORT|UCHAR|PSCSI_REQUEST_BLOCK|SCSI_ADAPTER_CONTROL_STATUS) " + name
+    signature = re.search(r"(?m)^(?:static )?(?:BOOLEAN|VOID|ULONG|USHORT|UCHAR|PSCSI_REQUEST_BLOCK|SCSI_ADAPTER_CONTROL_STATUS|enum NvmeTimerPeriod) " + name
                           + r"\([^;]*?\)\n\{", source)
     if signature is None:
         raise ValueError(name)
@@ -44,10 +45,13 @@ def enum(source, key):
 prelude = (ROOT / "test-cxh10-double.c").read_text()
 types, model, checks = prelude.split("/* DRIVER INSERT */\n")
 constants = "\n".join(line for line in header.splitlines() if re.match(
-    r"#define (NVMENT_(?:HOTPLUG_[A-Z_]+|PORT_SHUTDOWN_USEC|ADMIN_TIMEOUT_MS|"
-    r"MAX_LUNS|MISSED_IRQ_LIMIT|TARGETS|LUNS_PER_TARGET|WATCHDOG_USEC)|ADMIN_CID_SYNC)\s", line))
+    r"#define (NVMEWIN_(?:HOTPLUG_[A-Z_]+|PORT_SHUTDOWN_USEC|ADMIN_TIMEOUT_MS|"
+    r"MAX_LUNS|MAX_META|MISSED_IRQ_LIMIT|TARGETS|LUNS_PER_TARGET|WATCHDOG_USEC|AER_LOG_TICKS|"
+    r"POLL_SPINS|POLL_INTERVAL_USEC|POLL_STEP)|"
+    r"ADMIN_CID_SYNC|CID_KIND_MASK|NVME_MAX_QUEUE_SIZE|NVME_SPLIT_CID_BASE)[\s(]", line))
 functions = [
     (main, names) for names in (
+        "NvmeIntMask NvmeIntUnmask",
         "NvmeSrbTimeLeft NvmeCanHoldRequest NvmeNextRequest",
         "NvmeTrackIssued NvmeTrackWrite NvmeUnlinkIssued NvmeMarkSuperseded NvmeCompleteSrb",
         "NvmeHoldRequest NvmeTakeHeldRequest NvmePushHeldRequest NvmeFailIssuedRequests NvmeFailHeldRequests",
@@ -56,7 +60,8 @@ functions = [
     (satl, "ScsiSetSense"),
     (cmd, "NvmeSetupStall NvmeAdminSync NvmeCreateIoCQ NvmeCreateIoSQ NvmeCreateIoQueues"),
     (cmd, "NvmeRejectSetup NvmeSameSavedNamespace"),
-    (cmd, "NvmeIdentifyInto NvmeIdentifySync NvmeHasBytes NvmeReadNamespaceIds"),
+    (cmd, "NvmeIdentifyInto NvmeIdentifySync NvmeHasBytes NvmeApplyTransfer"),
+    (cmd, "NvmeAddNamespaceData NvmeReadNamespaceIds"),
     (cmd, "NvmeMissingNamespaceIds NvmeNamespaceIdentityIncomplete NvmeIdentifyNamespaces"),
     (cmd, "NvmeConfigureAer NvmePreserveCache NvmeStartReady"),
     (cmd, "NvmeIdentityTextPresent NvmeControllerIdentityPresent"),
@@ -101,24 +106,44 @@ pci_fields = harness.split("/* PCI FIELDS */")[1]
 pci_model = harness.split("/* PCI MODEL */")[1]
 pci_code = "\n\n".join(port if args.w9x else identity)
 if args.w9x:
-    pci_code += "\n#undef NVMENT_W9X"
+    pci_code += "\n#undef NVMEWIN_W9X"
 types = types.replace("/* PCI CONSTANTS */", pci_constants).replace("/* PCI FIELDS */", pci_fields)
 model = model.replace("/* PCI MODEL */", pci_model)
 parts = [constants, types, model, pci_code, enum(cmd, "HpCreateCq"), enum(cmd, "HpStartReady")]
+if args.w9x:
+    parts += [extract(cmd, name) for name in
+              ("NvmeSplitBatchChildren9x", "NvmePortTransferLimit9x", "NvmeRetireSplit9x")]
+    parts.append("#define NVMEWIN_W9X\n" + extract(main, "NvmeRunHeldRequest") + "\n#undef NVMEWIN_W9X")
+    parts.append("#define NVMEWIN_W9X\n" + "\n\n".join(extract(main, name) for name in
+                  ("NvmeAerLogNeedsTimer9x", "NvmeTimerPeriod9x", "NvmeRecoveryLeadMs9x",
+                   "NvmeSrbRecoveryLeadMs9x", "NvmeIssuedTimedOut9x")) + "\n#undef NVMEWIN_W9X")
+vpd_start = satl.index("            ULONG maxTransferBlocks;", satl.index("pageCode == 0xB0"))
+vpd_end = satl.index("\n", satl.index("inquiryData[11] =", vpd_start))
+vpd = ("static void read_vpd_limit(PHW_DEVICE_EXTENSION DevExt, PNVME_LUN lun, UCHAR *inquiryData)\n{\n"
+       + satl[vpd_start:vpd_end] + "\n}")
+parts.append(("#define NVMEWIN_W9X\n" + vpd + "\n#undef NVMEWIN_W9X") if args.w9x else vpd)
 for driver, names in functions:
     for name in names.split():
         part = extract(driver, name)
         if name == "HwAdapterState":
             part = part.replace("IN PVOID Context,", "IN PVOID Context __attribute__((unused)),")
-        if args.w9x and name in {"NvmeBeginRecovery", "NvmeReinitialize"}:
-            part = "#define NVMENT_W9X\n" + part + "\n#undef NVMENT_W9X"
+        if args.w9x and name in {"NvmeBeginRecovery", "NvmeReinitialize", "NvmeReplayIssued",
+                                 "NvmeCompleteSrb", "NvmeApplyTransfer", "NvmeAddNamespaceData",
+                                 "NvmeFailIssuedRequests", "NvmeRetireUnreachable", "NvmeRecoverDrop",
+                                 "NvmeTimer", "NvmeArmWatchdog", "NvmeArmHotPlug", "HwResetBus", "NvmeNextRequest",
+                                 "NvmeIntMask", "NvmeIntUnmask"}:
+            part = "#define NVMEWIN_W9X\n" + part + "\n#undef NVMEWIN_W9X"
         parts.append(part)
 if args.w9x:
-    parts.insert(0, "#define TEST_W9X\n#define NVMENT_W9X")
+    parts.insert(0, "#define TEST_W9X\n#define NVMEWIN_W9X")
+    parts.append("#define NVMEWIN_W9X\n" + extract(main, "NvmePollSrb") + "\n#undef NVMEWIN_W9X")
+    parts.append(extract(util, "FreePrpListPage"))
+    parts += [extract(cpl, name) for name in
+              ("NvmeFinishSplit9x", "NvmeCompleteSplitChild9x", "NvmeCompleteSplitFlush9x")]
 parts += [checks]
 compile_and_run("test-recovery", "\n\n".join(parts))
 compile_and_run("test-pci-recovery-nt", harness.replace("/* DRIVER INSERT */", "\n\n".join(identity)))
-compile_and_run("test-pci-recovery-9x", "#define NVMENT_W9X\n" +
+compile_and_run("test-pci-recovery-9x", "#define NVMEWIN_W9X\n" +
                 harness.replace("/* DRIVER INSERT */", "\n\n".join(port)))
 
 # Conservatively follow direct calls in both OS branches. The mapping entry

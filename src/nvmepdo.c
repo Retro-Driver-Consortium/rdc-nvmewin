@@ -426,9 +426,12 @@ NvmeHookDeviceControl(IN PVOID DriverObject)
 /* Start of an adapter without an interrupt (Intel VMD)                */
 /* ------------------------------------------------------------------ */
 
-/* Exported by every HAL; not in every DDK header for every platform */
-ULONG NTAPI HalGetInterruptVector(INTERFACE_TYPE InterfaceType, ULONG BusNumber, ULONG BusInterruptLevel,
-                                  ULONG BusInterruptVector, PKIRQL Irql, PKAFFINITY Affinity);
+/* The amd64 WDK hides this HAL export with the other legacy routines. */
+#if !defined(__GNUC__) && defined(_AMD64_)
+NTHALAPI ULONG NTAPI HalGetInterruptVector(INTERFACE_TYPE InterfaceType, ULONG BusNumber,
+                                          ULONG BusInterruptLevel, ULONG BusInterruptVector,
+                                          PKIRQL Irql, PKAFFINITY Affinity);
+#endif
 
 /* An Intel VMD has no INTx pin (it signals MSI-X only, which ScsiPort does
    not use), and ScsiPort does not start a PCI adapter whose resources hold
@@ -456,6 +459,7 @@ typedef struct _NVME_PNP_LISTS {
 } NVME_PNP_LISTS;
 
 static NVME_PNP_LISTS g_NvmePnpLists[NVME_PNP_LIST_SLOTS];
+static KSPIN_LOCK g_NvmePnpListsLock;
 static PDRIVER_DISPATCH g_NvmeOrigPnp;
 
 static PCM_PARTIAL_RESOURCE_DESCRIPTOR
@@ -567,20 +571,62 @@ NvmeDormantIrq(VOID)
     return 0;
 }
 
+/* Reserve space before changing interrupts. Reuse any lists owned by this FDO. */
+static NVME_PNP_LISTS *
+NvmeReservePnpLists(IN PDEVICE_OBJECT Device)
+{
+    ULONG i;
+    KIRQL irql;
+    NVME_PNP_LISTS *slot = NULL;
+
+    KeAcquireSpinLock(&g_NvmePnpListsLock, &irql);
+    for (i = 0; i < NVME_PNP_LIST_SLOTS; i++) {
+        if (g_NvmePnpLists[i].Device == Device) {
+            slot = &g_NvmePnpLists[i];
+            break;
+        }
+        if (slot == NULL && g_NvmePnpLists[i].Device == NULL) slot = &g_NvmePnpLists[i];
+    }
+    if (slot != NULL) slot->Device = Device;
+    KeReleaseSpinLock(&g_NvmePnpListsLock, irql);
+    return slot;
+}
+
+/* A failed claim abandons an empty reservation and keeps any previous pair. */
+static VOID
+NvmeSetPnpLists(IN NVME_PNP_LISTS *Slot, IN PCM_RESOURCE_LIST Raw, IN PCM_RESOURCE_LIST Translated)
+{
+    KIRQL irql;
+
+    KeAcquireSpinLock(&g_NvmePnpListsLock, &irql);
+    if (Raw != NULL) {
+        if (Slot->Raw != NULL) ExFreePool(Slot->Raw);
+        if (Slot->Translated != NULL) ExFreePool(Slot->Translated);
+        Slot->Raw = Raw;
+        Slot->Translated = Translated;
+    } else if (Slot->Raw == NULL) {
+        Slot->Device = NULL;
+    }
+    KeReleaseSpinLock(&g_NvmePnpListsLock, irql);
+}
+
 static VOID
 NvmeFreePnpLists(IN PDEVICE_OBJECT Device)
 {
     ULONG i;
+    KIRQL irql;
+
+    KeAcquireSpinLock(&g_NvmePnpListsLock, &irql);
     for (i = 0; i < NVME_PNP_LIST_SLOTS; i++) {
         if (g_NvmePnpLists[i].Device == Device) {
             if (g_NvmePnpLists[i].Raw != NULL) ExFreePool(g_NvmePnpLists[i].Raw);
             if (g_NvmePnpLists[i].Translated != NULL) ExFreePool(g_NvmePnpLists[i].Translated);
             NvmePdoZero(&g_NvmePnpLists[i], sizeof(g_NvmePnpLists[i]));
+            break;
         }
     }
+    KeReleaseSpinLock(&g_NvmePnpListsLock, irql);
 }
-
-
 
 static NTSTATUS NTAPI
 NvmePnpDispatch(IN PDEVICE_OBJECT Device, IN PIRP Irp)
@@ -592,7 +638,7 @@ NvmePnpDispatch(IN PDEVICE_OBJECT Device, IN PIRP Irp)
     if (minor == IRP_MN_START_DEVICE && Device->DeviceType == FILE_DEVICE_CONTROLLER) {
         PCM_RESOURCE_LIST raw = stack->Parameters.StartDevice.AllocatedResources;
         PCM_RESOURCE_LIST translated = stack->Parameters.StartDevice.AllocatedResourcesTranslated;
-        ULONG count, rawInts = 0, trInts = 0, i;
+        ULONG count, rawInts = 0, trInts = 0;
 #ifdef NVMEWIN_DBG
         {
             ULONG c2 = 0, n2 = 0, k;
@@ -614,16 +660,9 @@ NvmePnpDispatch(IN PDEVICE_OBJECT Device, IN PIRP Irp)
             ULONG irq = NvmeDormantIrq();
             PCM_RESOURCE_LIST newRaw = irq != 0 ? NvmeAddIrq(raw, FALSE, irq) : NULL;
             PCM_RESOURCE_LIST newTranslated = newRaw != NULL ? NvmeAddIrq(translated, TRUE, irq) : NULL;
-            if (newRaw != NULL && newTranslated != NULL) {
-                NvmeFreePnpLists(Device);
-                for (i = 0; i < NVME_PNP_LIST_SLOTS; i++) {
-                    if (g_NvmePnpLists[i].Device == NULL) {
-                        g_NvmePnpLists[i].Device = Device;
-                        g_NvmePnpLists[i].Raw = newRaw;
-                        g_NvmePnpLists[i].Translated = newTranslated;
-                        break;
-                    }
-                }
+            NVME_PNP_LISTS *slot = newTranslated != NULL ? NvmeReservePnpLists(Device) : NULL;
+            if (slot != NULL) {
+                NvmeSetPnpLists(slot, newRaw, newTranslated);
                 stack->Parameters.StartDevice.AllocatedResources = newRaw;
                 stack->Parameters.StartDevice.AllocatedResourcesTranslated = newTranslated;
             } else {
@@ -646,14 +685,35 @@ NvmePnpDispatch(IN PDEVICE_OBJECT Device, IN PIRP Irp)
 #include "irqcapt.h"
 
 BOOLEAN
-NvmeIrqCaptTake(OUT PULONG Vector, OUT PULONG Irql)
+NvmeIrqCaptTake(ULONG Bus, ULONG Slot, OUT PIRQCAPT_INFO Info)
 {
-    return IrqCaptTake(Vector, Irql);
+    return IrqCaptTake(Bus, Slot, Info);
+}
+
+/* The ISA descriptors replace the original line even if the captured
+   PCI coordinates later fail the miniport's identity check. */
+BOOLEAN
+NvmeIrqCaptIsa(ULONG Bus, ULONG Slot)
+{
+    return IrqCaptIsa(Bus, Slot);
+}
+
+BOOLEAN NvmeOwnLineShared(const IRQCAPT_INFO *Info)
+{
+    return (BOOLEAN)(Info->Bus == IRQCAPT_UNKNOWN_BDF ||
+        MsixLineSharedMap(IrqCaptPciHeader, NULL, Info->Bus, Info->Device, Info->Function,
+                          Info->RawLevel, Info->FirmwareLine, NULL, NULL));
+}
+
+ULONG
+NvmeCurrentCpu(VOID)
+{
+    return KeGetCurrentProcessorNumber();
 }
 
 /* After ScsiPortInitialize: ScsiPort's IRP_MJ_PNP entry gets a front end */
 VOID
-NvmeHookPnp(IN PVOID DriverObject)
+NvmeHookPnp(IN PVOID DriverObject, IN PVOID RegistryPath)
 {
     PDRIVER_OBJECT driver = (PDRIVER_OBJECT)DriverObject;
 
@@ -662,13 +722,14 @@ NvmeHookPnp(IN PVOID DriverObject)
         return;
     }
     {
-        ULONG major = 0, minor = 0;
-        PsGetVersion(&major, &minor, NULL, NULL);
+        ULONG major = 0;
+        PsGetVersion(&major, NULL, NULL, NULL);
         g_NvmeNt6 = (BOOLEAN)(major >= 6);
     }
+    KeInitializeSpinLock(&g_NvmePnpListsLock);
     g_NvmeOrigPnp = driver->MajorFunction[IRP_MJ_PNP];
     driver->MajorFunction[IRP_MJ_PNP] = NvmePnpDispatch;
-    IrqCaptHook(driver);                /* in front: the start's interrupt first */
+    IrqCaptHook(driver, (PUNICODE_STRING)RegistryPath);                /* in front: the start's interrupt first */
 }
 
 /* PCI bus entries for loaders without NTDETECT (pcidesc.h) */

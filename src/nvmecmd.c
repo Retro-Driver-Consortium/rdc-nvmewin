@@ -1,6 +1,11 @@
 // building and sending NVME commands
+// Copyright (c) 2026, Yeo Kheng Meng (Stor98)
 #include "nvmewin.h"
 #include "nvmeutil.h"
+#ifdef NVMEWIN_W9X
+#include "nvmebar.h"
+#include "nvmesplit9x.h"
+#endif
 
 #if (_WIN32_WINNT >= 0x500) && !defined(NVMEWIN_W9X)
 // A data buffer ScsiPort mapped into system space (MapBuffers): its pages
@@ -370,6 +375,14 @@ static const UCHAR NvmeSbLayout[2][SB_FIELDS] = {
 #define SB_U32(p, o)    (*(ULONG UNALIGNED *)((p) + (o)))
 #define SB_U16(p, o)    (*(USHORT UNALIGNED *)((p) + (o)))
 
+#ifdef NVMEWIN_W9X
+static BOOLEAN NvmeBiosQueueSpanValid(IN ULONGLONG Base, IN ULONG Length)
+{
+    return (BOOLEAN)(Base != 0 && (Base >> 32) == 0 && (Base & (NVME_PAGE_SIZE - 1)) == 0 &&
+                     Length != 0 && Length - 1 <= 0xFFFFFFFFUL - (ULONG)Base);
+}
+#endif
+
 static PUCHAR NvmeFindSeaBiosCtrl(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Asq)
 {
     PUCHAR area, p;
@@ -377,6 +390,9 @@ static PUCHAR NvmeFindSeaBiosCtrl(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Asq)
     ULONG off, stride, db = DevExt->BarPhys + 0x1000, l;
 
     // The page of the admin queue and the 32 KB above it (BIOS memory)
+#ifdef NVMEWIN_W9X
+    if (!NvmeBiosQueueSpanValid(Asq, 0x9000)) return NULL;
+#endif
     area = (PUCHAR)NvmeMapPhysToLinear(Asq, 0x9000, 0);
     if (area == NULL || area == (PUCHAR)0xFFFFFFFF) {
         return NULL;
@@ -409,20 +425,36 @@ VOID NvmeCaptureBiosQueue(IN PHW_DEVICE_EXTENSION DevExt)
     ULONG aqa, entries, i, cqBase = 0, cqSize = 0, sqSize = 0;
     ULONGLONG asq;
     PULONG sq, e;
+#ifdef NVMEWIN_W9X
+    ULONG cc, csts;
+#endif
 
     DevExt->BiosCq = NULL;
     DevExt->BiosCtrl = NULL;
     DevExt->BiosSqBase = 0;
     DevExt->BiosSqMem = NULL;
     DevExt->BiosQueueOn = FALSE;
+#ifdef NVMEWIN_W9X
+    cc = NvmeReadReg32(DevExt, NVME_REG_CC);
+    if (cc == 0xFFFFFFFF || !(cc & NVME_CC_ENABLE)) return;
+    csts = NvmeReadReg32(DevExt, NVME_REG_CSTS);
+    if (csts == 0xFFFFFFFF || !(csts & NVME_CSTS_RDY)) return;
+    aqa = NvmeReadReg32(DevExt, NVME_REG_AQA);
+    if (aqa == 0xFFFFFFFF) return;
+#else
     if (!(NvmeReadReg32(DevExt, NVME_REG_CC) & NVME_CC_ENABLE) ||
         !(NvmeReadReg32(DevExt, NVME_REG_CSTS) & NVME_CSTS_RDY)) {
         return;
     }
     aqa = NvmeReadReg32(DevExt, NVME_REG_AQA);
+#endif
     asq = NvmeReadReg64(DevExt, NVME_REG_ASQ);
     entries = (aqa & 0xFFF) + 1;
+#ifdef NVMEWIN_W9X
+    if (!NvmeBiosQueueSpanValid(asq, entries * NVME_SQ_ENTRY_SIZE)) {
+#else
     if (asq == 0 || (asq >> 32) != 0 || (asq & 0xFFF) != 0) {
+#endif
         return;
     }
     DevExt->BiosCtrl = NvmeFindSeaBiosCtrl(DevExt, (ULONG)asq);
@@ -451,8 +483,14 @@ VOID NvmeCaptureBiosQueue(IN PHW_DEVICE_EXTENSION DevExt)
             DevExt->BiosSqBase = e[6];
         }
     }
+#ifdef NVMEWIN_W9X
+    if (cqSize < 2 || sqSize < 2 ||
+        sqSize > NVMEWIN_BIOS_SQ_PAGES * NVME_PAGE_SIZE / NVME_SQ_ENTRY_SIZE || cqSize > 4096 ||
+        !NvmeBiosQueueSpanValid(cqBase, cqSize * NVME_CQ_ENTRY_SIZE)) {
+#else
     if (cqBase == 0 || (cqBase & 0xFFF) != 0 || cqSize < 2 || sqSize < 2 ||
         sqSize > NVMEWIN_BIOS_SQ_PAGES * NVME_PAGE_SIZE / NVME_SQ_ENTRY_SIZE || cqSize > 4096) {
+#endif
         return;
     }
     DevExt->BiosCq = (PULONG)NvmeMapPhysToLinear(cqBase, cqSize * NVME_CQ_ENTRY_SIZE, 0);
@@ -462,7 +500,11 @@ VOID NvmeCaptureBiosQueue(IN PHW_DEVICE_EXTENSION DevExt)
     DevExt->BiosCqPhys = cqBase;
     DevExt->BiosCqSize = (USHORT)cqSize;
     DevExt->BiosSqSize = (USHORT)sqSize;
+#ifdef NVMEWIN_W9X
+    if (NvmeBiosQueueSpanValid(DevExt->BiosSqBase, sqSize * NVME_SQ_ENTRY_SIZE)) {
+#else
     if ((DevExt->BiosSqBase & 0xFFF) == 0 && DevExt->BiosSqBase != 0) {
+#endif
         DevExt->BiosSqMem = (PULONG)NvmeMapPhysToLinear(DevExt->BiosSqBase, sqSize * NVME_SQ_ENTRY_SIZE, 0);
         if (DevExt->BiosSqMem == (PULONG)0xFFFFFFFF) {
             DevExt->BiosSqMem = NULL;
@@ -753,6 +795,10 @@ static VOID NvmeApplyTransfer(IN PHW_DEVICE_EXTENSION DevExt, IN UCHAR Mdts)
     // Value is in units of minimum memory page size (CAP.MPSMIN)
     // Maximum transfer = 2^MDTS * minimum page size
     // If MDTS is 0, there is no maximum transfer size limit from the controller
+#ifdef NVMEWIN_W9X
+    // Keep the discovery ceiling, including any metadata clamp, across setup.
+    if (DevExt->TransferReported) return;
+#endif
     DevExt->MaxDataTransferSizePower = Mdts;
 
     // Driver maximum: One PRP list page with 512 entries * 4KB per entry = 2MB
@@ -770,10 +816,12 @@ static VOID NvmeApplyTransfer(IN PHW_DEVICE_EXTENSION DevExt, IN UCHAR Mdts)
             DevExt->MaxTransferSizeBytes = driverMaxTransfer;
         }
     }
-    // Set up again: never more than ScsiPort was told at the start
+#ifndef NVMEWIN_W9X
+    // The single-command path must fit the reported port limit.
     if (DevExt->TransferReported && DevExt->MaxTransferSizeBytes > DevExt->ReportedTransfer) {
         DevExt->MaxTransferSizeBytes = DevExt->ReportedTransfer;
     }
+#endif
 }
 
 //
@@ -850,6 +898,22 @@ static BOOLEAN NvmeHasBytes(IN const UCHAR *Bytes, IN ULONG Length)
     return FALSE;
 }
 
+#ifdef NVMEWIN_W9X
+static ULONG NvmeSplitBatchChildren9x(IN PHW_DEVICE_EXTENSION DevExt, IN BOOLEAN Metadata)
+{
+    ULONG children = DevExt->IoQueue.QueueSize - 1;
+    ULONG pages = DevExt->SgListPages;
+
+    // Reserve a slot for ORDERED on queues that can batch its flush.
+    // AER and namespace Identify can each retain a page on timeout.
+    // Leave one more page free at the largest staged request size.
+    if (children > 1) children--;
+    pages = pages > 3 ? pages - 3 : 0;
+    if (Metadata) pages /= 2;
+    return children < pages ? children : pages;
+}
+#endif
+
 //
 // NvmeAddNamespaceData - Give a namespace a LUN from its Identify data: the
 // next one (Slot = LunCount), or the one it had before it went away
@@ -862,6 +926,9 @@ static BOOLEAN NvmeAddNamespaceData(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Nam
     UCHAR lbads;
     USHORT ms, metaSize;
     BOOLEAN piAct;
+#ifdef NVMEWIN_W9X
+    UCHAR blockShift;
+#endif
 
     // NVMe 1.x reserves FLBAS[6:5]. NVMe 2.x uses them for extended
     // format indices when more formats are reported; we support LBAF0..15.
@@ -901,7 +968,7 @@ static BOOLEAN NvmeAddNamespaceData(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Nam
             piAct = (BOOLEAN)(dps != 0);
             if (blocks * ms > NVME_PAGE_SIZE) {
                 if (!DevExt->TransferReported) {
-                    // Before ScsiPort knows the limit: transfers small enough for one page
+                    // Keep each command small enough for one metadata page
                     DevExt->MaxTransferSizeBytes = (NVME_PAGE_SIZE / ms) << lbads;
                 } else {
                     ms = 0xFFFF;
@@ -918,6 +985,16 @@ static BOOLEAN NvmeAddNamespaceData(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Nam
         return FALSE;
     }
 
+#ifdef NVMEWIN_W9X
+    // A late namespace must fit the published limit. The serial bounce
+    // path can handle requests that exceed the batch's page or SQ budget.
+    blockShift = DevExt->Sector4K && lbads == 9 && nsData->NamespaceSize >= 0x100000000ULL ? 12 : lbads;
+    if (DevExt->TransferReported && DevExt->SplitEnabled && DevExt->XBounce == NULL) {
+        ULONG chunk = (DevExt->MaxTransferSizeBytes >> blockShift) << blockShift;
+        ULONG limit = NvmeSplitPortLimit9x(1, chunk, NvmeSplitBatchChildren9x(DevExt, (BOOLEAN)(metaSize != 0)));
+        if ((DevExt->PortTransferBytes >> blockShift) > (limit >> blockShift)) return FALSE;
+    }
+#endif
     lun = &DevExt->Luns[Slot];
     lun->NamespaceId = NamespaceId;
     lun->GoneNsid = 0;
@@ -1716,6 +1793,60 @@ static BOOLEAN NvmeIsTrimPattern(IN PHW_DEVICE_EXTENSION DevExt, IN PUCHAR Data,
     return TRUE;
 }
 
+static BOOLEAN NvmeWriteIsTrimPattern(IN PHW_DEVICE_EXTENSION DevExt,
+                                     IN PSCSI_REQUEST_BLOCK Srb, IN ULONG Bytes)
+{
+    PNVME_SRB_EXTENSION ext = (PNVME_SRB_EXTENSION)Srb->SrbExtension;
+
+    return (BOOLEAN)(DevExt->TrimEnable && !DevExt->HpWriteThrough && !ext->HpReplayWrite &&
+                     NvmeIsTrimPattern(DevExt, (PUCHAR)Srb->DataBuffer, Bytes));
+}
+
+static VOID NvmeBuildTrimPatternDsm(IN PHW_DEVICE_EXTENSION DevExt, IN PNVME_LUN Lun,
+                                    IN ULONGLONG Lba, IN ULONG Blocks, IN UCHAR Page,
+                                    IN OUT PNVME_COMMAND Cmd)
+{
+    PULONG range = (PULONG)GetPrpListPageVirtual(DevExt, Page);
+
+    range[0] = 0;
+    range[1] = Blocks << Lun->LbaShift;
+    Lba <<= Lun->LbaShift;
+    range[2] = (ULONG)Lba;
+    range[3] = (ULONG)(Lba >> 32);
+    Cmd->CDW0.Fields.Opcode = NVME_CMD_DSM;
+    Cmd->CDW2 = 0;
+    Cmd->CDW3 = 0;
+    Cmd->MPTR = 0;
+    Cmd->PRP1 = GetPrpListPagePhysical(DevExt, Page).QuadPart;
+    Cmd->PRP2 = 0;
+    Cmd->CDW10 = 0;  // one range
+    Cmd->CDW11 = NVME_DSM_DEALLOCATE;
+    Cmd->CDW12 = 0;
+    Cmd->CDW13 = 0;
+    Cmd->CDW14 = 0;
+    Cmd->CDW15 = 0;
+}
+
+#ifdef NVMEWIN_W9X
+static PHYSICAL_ADDRESS NvmePrpTranslate9x(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb,
+                                           IN ULONG Offset, IN ULONG Want, IN OUT PULONG Length,
+                                           IN OUT NvmePrpExtent9x *Extent)
+{
+    PHYSICAL_ADDRESS phys;
+
+    phys.QuadPart = NvmePrpReuse9x(Extent, Offset, Want);
+    if (phys.QuadPart != 0) {
+        *Length = Want;
+        return phys;
+    }
+    phys = ScsiPortGetPhysicalAddress(DevExt, Srb, (PUCHAR)Srb->DataBuffer + Offset, Length);
+    Extent->Offset = Offset;
+    Extent->Length = *Length;
+    Extent->Address = phys.QuadPart;
+    return phys;
+}
+#endif
+
 //
 // NvmePrpRun - TRUE when the Want bytes of the buffer from data offset
 // Offset are one physical run that starts at Phys, Len of them the run
@@ -1723,8 +1854,14 @@ static BOOLEAN NvmeIsTrimPattern(IN PHW_DEVICE_EXTENSION DevExt, IN PUCHAR Data,
 // reports in pieces counts when each piece continues the last. Every entry
 // after the first must also start a page (PageStart).
 //
+#ifdef NVMEWIN_W9X
+static BOOLEAN NvmePrpRun(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb, IN ULONG Offset,
+                          IN PHYSICAL_ADDRESS Phys, IN ULONG Len, IN ULONG Want, IN BOOLEAN PageStart,
+                          IN OUT NvmePrpExtent9x *Extent)
+#else
 static BOOLEAN NvmePrpRun(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb, IN ULONG Offset,
                           IN PHYSICAL_ADDRESS Phys, IN ULONG Len, IN ULONG Want, IN BOOLEAN PageStart)
+#endif
 {
     PHYSICAL_ADDRESS next;
     ULONG more;
@@ -1732,12 +1869,26 @@ static BOOLEAN NvmePrpRun(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK
     if (PageStart && (Phys.QuadPart & NVME_PAGE_MASK) != 0) {
         return FALSE;
     }
+#ifdef NVMEWIN_W9X
+    if (Len == 0 || Want == 0 || Want - 1 > ~0ULL - (ULONGLONG)Phys.QuadPart) {
+        return FALSE;
+    }
+#endif
     while (Len < Want) {
         more = Want - Len;
+#ifdef NVMEWIN_W9X
+        next = NvmePrpTranslate9x(DevExt, Srb, Offset + Len, more, &more, Extent);
+        if (next.QuadPart == 0 || more == 0 || (ULONGLONG)next.QuadPart != (ULONGLONG)Phys.QuadPart + Len) {
+            return FALSE;
+        }
+        // Keep the full last extent in the cache and cap only this span.
+        if (more >= Want - Len) return TRUE;
+#else
         next = ScsiPortGetPhysicalAddress(DevExt, Srb, (PUCHAR)Srb->DataBuffer + Offset + Len, &more);
         if (next.QuadPart == 0 || more == 0 || next.QuadPart != Phys.QuadPart + Len) {
             return FALSE;
         }
+#endif
         Len += more;
     }
     return TRUE;
@@ -1754,9 +1905,9 @@ static BOOLEAN NvmePrpRun(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK
 // that both are contiguous within it and equal at its start means equal
 // throughout.
 //
-static BOOLEAN NvmeLinearMatches9x(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb)
+static BOOLEAN NvmeLinearMatches9x(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb,
+                                     IN ULONG total)
 {
-    ULONG total = Srb->DataTransferLength;
     ULONG off = 0;
     ULONG run, step, lin, pte;
     PHYSICAL_ADDRESS pa;
@@ -1805,6 +1956,7 @@ static int NvmeBounce9x(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK S
     if (DevExt->XBounce == NULL || Srb->DataTransferLength > (NVMEWIN_XBOUNCE_PAGES << NVME_PAGE_SHIFT)) {
         DevExt->RejectedRequests++;
         Lun->NonTaggedInFlight = NULL;
+        NvmeFreeSrbPages(DevExt, srbExt);
         ScsiError(DevExt, Srb, SRB_STATUS_INVALID_REQUEST);
         return -1;
     }
@@ -1812,13 +1964,14 @@ static int NvmeBounce9x(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK S
         Lun->NonTaggedInFlight = NULL;
         return 0;
     }
-    if (!NvmeLinearMatches9x(DevExt, Srb)) {
+    if (!NvmeLinearMatches9x(DevExt, Srb, Srb->DataTransferLength)) {
 #ifdef NVMEWIN_DBG
         ScsiDebugPrint(0, "RDC NVMe driver for Windows: buffer %p (%u bytes) is not the linear memory of its runs - refused\n",
                        Srb->DataBuffer, Srb->DataTransferLength);
 #endif
         DevExt->RejectedRequests++;
         Lun->NonTaggedInFlight = NULL;
+        NvmeFreeSrbPages(DevExt, srbExt);
         ScsiError(DevExt, Srb, SRB_STATUS_INVALID_REQUEST);
         return -1;
     }
@@ -1840,16 +1993,12 @@ static int NvmeBounce9x(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK S
 #endif
 
 //
-// NvmePrpMisfit - A buffer no PRP list can describe: through the bounce
-// buffer on 9x, where it may fit; a failed request otherwise, never a PRP
-// list that names other memory
+// NvmePrpMisfit - Fail a buffer that the NT PRP builder cannot describe
 //
+#ifndef NVMEWIN_W9X
 static int NvmePrpMisfit(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb, IN PNVME_COMMAND Cmd,
                          IN PNVME_LUN Lun, IN BOOLEAN IsWrite)
 {
-#ifdef NVMEWIN_W9X
-    return NvmeBounce9x(DevExt, Srb, Cmd, Lun, IsWrite);
-#else
     (void)Cmd;
     (void)IsWrite;
 #ifdef NVMEWIN_DBG
@@ -1860,8 +2009,375 @@ static int NvmePrpMisfit(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK 
     Lun->NonTaggedInFlight = NULL;
     ScsiError(DevExt, Srb, SRB_STATUS_INVALID_REQUEST);
     return -1;
-#endif
 }
+#endif
+
+#ifdef NVMEWIN_W9X
+// Map a slice using the original SRB and an absolute byte offset.  ScsiPort
+// can return an extent beyond the slice, but the PRP walk stops at Bytes.
+static int NvmeMapReadWrite9x(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb,
+                            IN ULONG Offset, IN ULONG Bytes, OUT PNVME_COMMAND Cmd,
+                            OUT PUCHAR Page)
+{
+    NvmePrpExtent9x extent = {0, 0, 0};
+    PHYSICAL_ADDRESS phys;
+    ULONG length = Bytes, span, remaining, index;
+    PULONGLONG entries;
+    BOOLEAN list;
+
+    if (((ULONG_PTR)Srb->DataBuffer & 3) != 0) return -2; // bounce
+    phys = NvmePrpTranslate9x(DevExt, Srb, Offset, Bytes, &length, &extent);
+    if (phys.QuadPart == 0) return -1; // unmapped
+    if ((phys.QuadPart & 3) != 0) return -2;
+    span = NVME_PAGE_SIZE - (ULONG)(phys.QuadPart & NVME_PAGE_MASK);
+    if (span > Bytes) span = Bytes;
+    if (!NvmePrpRun(DevExt, Srb, Offset, phys, length, span, FALSE, &extent)) return -2;
+
+    Cmd->PRP1 = phys.QuadPart;
+    Cmd->PRP2 = 0;
+    Offset += span;
+    remaining = Bytes - span;
+    if (remaining == 0) return 1;
+
+    list = (BOOLEAN)(remaining > NVME_PAGE_SIZE);
+    if (!NvmePrpListFits9x(remaining, NVME_PAGE_SIZE)) return -2;
+    entries = &Cmd->PRP2;
+    if (list) {
+        *Page = AllocatePrpListPage(DevExt);
+        if (*Page == 0xFF) return 0;
+        entries = (PULONGLONG)GetPrpListPageVirtual(DevExt, *Page);
+        Cmd->PRP2 = GetPrpListPagePhysical(DevExt, *Page).QuadPart;
+    }
+
+    for (index = 0; remaining != 0; index++) {
+        span = remaining < NVME_PAGE_SIZE ? remaining : NVME_PAGE_SIZE;
+        length = remaining;
+        phys = NvmePrpTranslate9x(DevExt, Srb, Offset, span, &length, &extent);
+        if (phys.QuadPart == 0) return -1;
+        if (!NvmePrpRun(DevExt, Srb, Offset, phys, length, span, TRUE, &extent)) return -2;
+        entries[index] = phys.QuadPart;
+        Offset += span;
+        remaining -= span;
+    }
+    return 1;
+}
+
+ULONG NvmePortTransferLimit9x(IN PHW_DEVICE_EXTENSION DevExt)
+{
+    ULONG childBytes = DevExt->MaxTransferSizeBytes;
+    ULONG i;
+    BOOLEAN metadata = FALSE;
+
+    if (DevExt->TransferReported) return DevExt->PortTransferBytes;
+    if (!DevExt->SplitEnabled) return NvmeSplitPortLimit9x(0, DevExt->MaxTransferSizeBytes, 1);
+    for (i = 0; i < DevExt->LunCount; i++) {
+        PNVME_LUN lun = &DevExt->Luns[i];
+        ULONG aligned = (DevExt->MaxTransferSizeBytes >> lun->BlockShift) << lun->BlockShift;
+
+        if (aligned < childBytes) childBytes = aligned;
+        if (lun->MetaSize != 0) metadata = TRUE;
+    }
+    return NvmeSplitPortLimit9x(1, childBytes, NvmeSplitBatchChildren9x(DevExt, metadata));
+}
+
+static VOID NvmeBuildSplitChild9x(IN PHW_DEVICE_EXTENSION DevExt, IN PNVME_SPLIT_CHILD9X Child,
+                                IN ULONGLONG Lba, IN BOOLEAN IsWrite, IN BOOLEAN Fua,
+                                OUT PNVME_COMMAND Cmd)
+{
+    PNVME_LUN lun = &DevExt->Luns[NVME_LUN_INDEX(Child->Srb)];
+    ULONG blocks = (Child->Bytes >> lun->BlockShift) << lun->LbaShift;
+
+    Lba = (Lba + (Child->Offset >> lun->BlockShift)) << lun->LbaShift;
+    memset(Cmd, 0, sizeof(*Cmd));
+    Cmd->CDW0.Fields.Opcode = IsWrite ? NVME_CMD_WRITE : NVME_CMD_READ;
+    Cmd->CDW0.Fields.Flags = NVME_CMD_PRP;
+    Cmd->CDW0.Fields.CommandId = (USHORT)(NVME_SPLIT_CID_BASE | (Child - DevExt->SplitChildren));
+    Cmd->NSID = lun->NamespaceId;
+    Cmd->CDW10 = (ULONG)Lba;
+    Cmd->CDW11 = (ULONG)(Lba >> 32);
+    Cmd->CDW12 = (blocks - 1) | (lun->PiAct ? NVME_RW_PRACT : 0);
+    if (Fua || (IsWrite && DevExt->HpWriteThrough && DevExt->VwcPresent)) Cmd->CDW12 |= NVME_RW_FUA;
+}
+
+static BOOLEAN NvmeSplitMetadata9x(IN PHW_DEVICE_EXTENSION DevExt, IN PNVME_SPLIT_CHILD9X Child,
+                                   IN OUT PNVME_COMMAND Cmd)
+{
+    PNVME_LUN lun = &DevExt->Luns[NVME_LUN_INDEX(Child->Srb)];
+    ULONG bytes = ((Cmd->CDW12 & 0xFFFF) + 1) * lun->MetaSize;
+
+    if (bytes == 0) return TRUE;
+    if (bytes > NVME_PAGE_SIZE) return FALSE;
+    Child->MetaPage = AllocatePrpListPage(DevExt);
+    if (Child->MetaPage == 0xFF) return FALSE;
+    if (Cmd->CDW0.Fields.Opcode == NVME_CMD_WRITE)
+        memset(GetPrpListPageVirtual(DevExt, Child->MetaPage), 0, bytes);
+    Cmd->MPTR = GetPrpListPagePhysical(DevExt, Child->MetaPage).QuadPart;
+    return TRUE;
+}
+
+// Each uncached staging page has its own physical address on 9x.
+static int NvmeMapSplitBuffer9x(IN PHW_DEVICE_EXTENSION DevExt, IN OUT PNVME_SPLIT_CHILD9X Child,
+                              IN OUT PNVME_COMMAND Cmd)
+{
+    ULONG offset = Child->Offset, remaining = Child->Bytes;
+    ULONG span = NVME_PAGE_SIZE - (offset & NVME_PAGE_MASK);
+    PULONGLONG entry = &Cmd->PRP1;
+    PHYSICAL_ADDRESS phys;
+    ULONG length;
+
+    while (remaining != 0) {
+        if (span > remaining) span = remaining;
+        length = span;
+        phys = ScsiPortGetPhysicalAddress(DevExt, NULL, DevExt->SplitBuffer + offset, &length);
+        if (length < span || phys.QuadPart == 0 ||
+            (phys.QuadPart & NVME_PAGE_MASK) != (offset & NVME_PAGE_MASK)) return -1;
+        *entry = phys.QuadPart;
+        remaining -= span;
+        offset += span;
+        span = NVME_PAGE_SIZE;
+        if (entry == &Cmd->PRP1) {
+            entry = &Cmd->PRP2;
+            if (remaining > NVME_PAGE_SIZE) {
+                Child->PrpPage = AllocatePrpListPage(DevExt);
+                if (Child->PrpPage == 0xFF) return 0;
+                entry = (PULONGLONG)GetPrpListPageVirtual(DevExt, Child->PrpPage);
+                Cmd->PRP2 = GetPrpListPagePhysical(DevExt, Child->PrpPage).QuadPart;
+            }
+        } else {
+            entry++;
+        }
+    }
+    return 1;
+}
+
+static VOID NvmeStageSplit9x(IN PNVME_QUEUE Queue, IN OUT PULONG Tail, IN PNVME_COMMAND Cmd)
+{
+    memcpy((PUCHAR)Queue->SubmissionQueue + *Tail * NVME_SQ_ENTRY_SIZE, Cmd, sizeof(*Cmd));
+    *Tail = (*Tail + 1) & Queue->QueueSizeMask;
+}
+
+static VOID NvmeRingSplit9x(IN PHW_DEVICE_EXTENSION DevExt, IN ULONG Tail,
+                          IN ULONG Entries, IN ULONG Children)
+{
+    PNVME_QUEUE queue = &DevExt->IoQueue;
+
+    queue->SubmissionQueueTail = Tail;
+    queue->Outstanding += Entries;
+    DevExt->CurrentQueueDepth += Entries;
+    if (DevExt->CurrentQueueDepth > DevExt->MaxQueueDepthReached)
+        DevExt->MaxQueueDepthReached = DevExt->CurrentQueueDepth;
+    while (Children-- != 0) NvmeDiagIncrement9x(&DevExt->SplitStats.SplitChildrenIssued);
+    NvmeRingDoorbell(DevExt, queue->QueueId, TRUE, (USHORT)Tail);
+    NvmeArmWatchdog(DevExt);
+}
+
+static VOID NvmeStageBounce9x(IN PHW_DEVICE_EXTENSION DevExt, IN OUT PNVME_SPLIT_CHILD9X Child,
+                            IN OUT PULONG Tail)
+{
+    PSCSI_REQUEST_BLOCK srb = Child->Srb;
+    PNVME_SRB_EXTENSION ext = (PNVME_SRB_EXTENSION)srb->SrbExtension;
+    ULONG pages = (Child->Bytes + NVME_PAGE_MASK) >> NVME_PAGE_SHIFT;
+    ULONGLONG lba;
+    ULONG blocks;
+    BOOLEAN write, fua;
+    NVME_COMMAND cmd;
+
+    ScsiGetLbaCount(srb, &lba, &blocks, &write, &fua);
+    NvmeBuildSplitChild9x(DevExt, Child, lba, write, fua, &cmd);
+    if (Child->MetaPage != 0xFF) {
+        if (write) memset(GetPrpListPageVirtual(DevExt, Child->MetaPage), 0, NVME_PAGE_SIZE);
+        cmd.MPTR = GetPrpListPagePhysical(DevExt, Child->MetaPage).QuadPart;
+    }
+    if (write) memcpy(DevExt->XBounce, (PUCHAR)srb->DataBuffer + Child->Offset, Child->Bytes);
+    cmd.PRP1 = DevExt->XBouncePage[0];
+    if (pages == 2) cmd.PRP2 = DevExt->XBouncePage[1];
+    if (pages > 2) cmd.PRP2 = DevExt->XBounceListPhys;
+    ext->SplitNextOffset += Child->Bytes;
+    NvmeStageSplit9x(&DevExt->IoQueue, Tail, &cmd);
+}
+
+BOOLEAN NvmeSubmitBounceChild9x(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb,
+                               IN PNVME_SPLIT_CHILD9X Child)
+{
+    PNVME_SRB_EXTENSION ext = (PNVME_SRB_EXTENSION)Srb->SrbExtension;
+    PNVME_QUEUE queue = &DevExt->IoQueue;
+    ULONG tail = queue->SubmissionQueueTail;
+
+    if (((tail + 1) & queue->QueueSizeMask) == queue->SubmissionQueueHead) return FALSE;
+    Child->Offset = ext->SplitNextOffset;
+    Child->Bytes = NvmeSplitChildLength9x(ext->SplitBytes - Child->Offset, ext->SplitChildBytes);
+    NvmeStageBounce9x(DevExt, Child, &tail);
+    // The bounce child stays outstanding across all of its slices.
+    NvmeRingSplit9x(DevExt, tail, 1, 1);
+    return TRUE;
+}
+
+VOID NvmeSubmitSplitAfterFlush9x(IN PHW_DEVICE_EXTENSION DevExt)
+{
+    PNVME_QUEUE queue = &DevExt->IoQueue;
+    ULONG tail = (queue->SubmissionQueueTail + 1) & queue->QueueSizeMask;
+
+    // The child was staged in the next SQ slot before ringing for the flush.
+    NvmeRingSplit9x(DevExt, tail, 1, 1);
+}
+
+// Drop the SRB references without freeing the old DMA storage. If the
+// controller is unreachable, the adapter stays offline until disable can
+// be confirmed. Setup then reclaims the old pool as a whole.
+VOID NvmeRetireSplit9x(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb)
+{
+    PNVME_SRB_EXTENSION ext = (PNVME_SRB_EXTENSION)Srb->SrbExtension;
+
+    if (DevExt->SplitActiveSrb != Srb) return;
+    memset(DevExt->SplitChildren, 0, sizeof(DevExt->SplitChildren));
+    DevExt->SplitActiveSrb = NULL;
+    if (DevExt->XBounceSrb == Srb) DevExt->XBounceSrb = NULL;
+    if (DevExt->Luns[NVME_LUN_INDEX(Srb)].NonTaggedInFlight == Srb)
+        DevExt->Luns[NVME_LUN_INDEX(Srb)].NonTaggedInFlight = NULL;
+    ext->SplitOutstanding = 0;
+}
+
+int NvmeSubmitSplit9x(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb,
+                     IN ULONGLONG Lba, IN ULONG Blocks, IN BOOLEAN IsWrite, IN BOOLEAN Fua,
+                     IN BOOLEAN Ordered)
+{
+    PNVME_SRB_EXTENSION ext = (PNVME_SRB_EXTENSION)Srb->SrbExtension;
+    PNVME_LUN lun = &DevExt->Luns[NVME_LUN_INDEX(Srb)];
+    PNVME_QUEUE queue = &DevExt->IoQueue;
+    PNVME_SPLIT_CHILD9X child;
+    NVME_COMMAND cmd;
+    ULONG bytes = Blocks << lun->BlockShift;
+    ULONG chunk = (DevExt->MaxTransferSizeBytes >> lun->BlockShift) << lun->BlockShift;
+    ULONG count, i, offset, tail, staged;
+    ULONG room = (queue->SubmissionQueueHead - queue->SubmissionQueueTail - 1) & queue->QueueSizeMask;
+    BOOLEAN deferChild = (BOOLEAN)(Ordered && queue->QueueSize == 2);
+    ULONG flushSlots = Ordered && !deferChild ? 1 : 0;
+    BOOLEAN pattern, deallocate;
+    int rc;
+
+    if (chunk == 0) return -1;
+    if (DevExt->SplitActiveSrb != NULL || (lun->NonTaggedInFlight != NULL && lun->NonTaggedInFlight != Srb))
+        return 0;
+    if (room == 0 || (deferChild && DevExt->CurrentQueueDepth != 0)) return 0;
+
+    // ScsiPort owns the caller's buffer. It can be released on timeout
+    // because the controller only sees driver-owned staging and pool pages.
+    if (!NvmeLinearMatches9x(DevExt, Srb, bytes)) return -1;
+    pattern = (BOOLEAN)(IsWrite && NvmeWriteIsTrimPattern(DevExt, Srb, bytes));
+    deallocate = (BOOLEAN)(pattern && (DevExt->Oncs & NVME_ONCS_DSM));
+
+    tail = (queue->SubmissionQueueTail + Ordered) & queue->QueueSizeMask;
+    count = deallocate ? 1 : NvmeSplitChildCount9x(bytes, chunk);
+    if (deallocate) {
+        if (room < 1 + flushSlots) return 0;
+        child = &DevExt->SplitChildren[0];
+        child->PrpPage = AllocatePrpListPage(DevExt);
+        if (child->PrpPage == 0xFF) return 0;
+        child->Srb = Srb;
+        child->Offset = 0;
+        child->Bytes = bytes;
+        child->MetaPage = 0xFF;
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.CDW0.Fields.CommandId = NVME_SPLIT_CID_BASE;
+        cmd.NSID = lun->NamespaceId;
+        NvmeBuildTrimPatternDsm(DevExt, lun, Lba, Blocks, child->PrpPage, &cmd);
+        NvmeStageSplit9x(queue, &tail, &cmd);
+        NvmeAddBytes(DevExt->TrimmedBytes, bytes);
+    } else if (DevExt->SplitBuffer != NULL &&
+               (DevExt->XBounce == NULL || count == 1 ||
+                count <= NvmeSplitBatchChildren9x(DevExt, (BOOLEAN)(lun->MetaSize != 0)))) {
+        // Publish the entire batch only after the staging pages are mapped.
+        if (count + flushSlots > room || count > NVME_MAX_QUEUE_SIZE) return 0;
+        offset = 0;
+        for (i = 0; i < count; i++) {
+            child = &DevExt->SplitChildren[i];
+            child->Srb = Srb;
+            child->Offset = offset;
+            child->Bytes = NvmeSplitChildLength9x(bytes - offset, chunk);
+            child->PrpPage = child->MetaPage = 0xFF;
+            NvmeBuildSplitChild9x(DevExt, child, Lba, IsWrite, Fua, &cmd);
+            rc = NvmeMapSplitBuffer9x(DevExt, child, &cmd);
+            if (rc > 0 && !NvmeSplitMetadata9x(DevExt, child, &cmd)) rc = 0;
+            if (rc <= 0) {
+                for (i++; i != 0; i--) {
+                    child = &DevExt->SplitChildren[i - 1];
+                    FreePrpListPage(DevExt, child->PrpPage);
+                    FreePrpListPage(DevExt, child->MetaPage);
+                    child->Srb = NULL;
+                }
+                return rc;
+            }
+            NvmeStageSplit9x(queue, &tail, &cmd);
+            offset += child->Bytes;
+        }
+        if (IsWrite) memcpy(DevExt->SplitBuffer, Srb->DataBuffer, bytes);
+    } else {
+        // The smaller bounce buffer may also be in use by legacy I/O.
+        // Drain prior requests before reserving it for this parent.
+        if (DevExt->CurrentQueueDepth != 0 || DevExt->XBounceSrb != NULL || room < 1 + flushSlots)
+            return 0;
+        if (chunk > (NVMEWIN_XBOUNCE_PAGES << NVME_PAGE_SHIFT))
+            chunk = NVMEWIN_XBOUNCE_PAGES << NVME_PAGE_SHIFT;
+        child = &DevExt->SplitChildren[0];
+        child->Srb = Srb;
+        child->PrpPage = child->MetaPage = 0xFF;
+        child->Offset = 0;
+        child->Bytes = NvmeSplitChildLength9x(bytes, chunk);
+        NvmeBuildSplitChild9x(DevExt, child, Lba, IsWrite, Fua, &cmd);
+        if (!NvmeSplitMetadata9x(DevExt, child, &cmd)) {
+            child->Srb = NULL;
+            return 0;
+        }
+        DevExt->XBounceSrb = Srb;
+        ext->SplitNextOffset = 0;
+        NvmeStageBounce9x(DevExt, child, &tail);
+        count = NvmeSplitChildCount9x(bytes, chunk);
+    }
+    if (pattern && !deallocate) NvmeAddBytes(DevExt->TrimWrittenBytes, bytes);
+    staged = DevExt->XBounceSrb == Srb ? 1 : count;
+    if (Ordered) {
+        ULONG flushTail = queue->SubmissionQueueTail;
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.CDW0.Fields.Opcode = NVME_CMD_FLUSH;
+        cmd.CDW0.Fields.CommandId = NVME_SPLIT_FLUSH_CID;
+        cmd.NSID = lun->NamespaceId;
+        NvmeStageSplit9x(queue, &flushTail, &cmd);
+        if (deferChild) tail = flushTail;
+    }
+    DevExt->SplitActiveSrb = Srb;
+    ext->SplitBytes = bytes;
+    ext->SplitChildBytes = chunk;
+    ext->SplitChildCount = (USHORT)count;
+    // A batched flush can complete after the children.
+    ext->SplitOutstanding = (USHORT)(staged + flushSlots);
+    ext->SplitFirstError = NVME_SC_SUCCESS;
+    ext->SplitRead = (BOOLEAN)!IsWrite;
+    if (ext->SplitChildCount > 1 && !ext->SplitCounted) {
+        NvmeDiagIncrement9x(&DevExt->SplitStats.SplitSrbs);
+        ext->SplitCounted = TRUE;
+    }
+    if (DevExt->HotPlug) {
+        ext->HpOpcode = deallocate ? NVME_CMD_DSM : (IsWrite ? NVME_CMD_WRITE : NVME_CMD_READ);
+        ext->HpMutates = IsWrite;
+        ext->HpFirstLba = Lba << lun->LbaShift;
+        ext->HpLastLba = ext->HpFirstLba + (((ULONGLONG)Blocks << lun->LbaShift) - 1);
+        ext->HpDsmRanges = deallocate ? 1 : 0;
+        if (IsWrite && !deallocate) NvmeTrackWrite(DevExt, Srb);
+    }
+    DevExt->TotalRequests++;
+    if (IsWrite) {
+        DevExt->TotalWrites++;
+        DevExt->TotalBytesWritten += bytes;
+        if (bytes > DevExt->MaxWriteSize) DevExt->MaxWriteSize = bytes;
+    } else {
+        DevExt->TotalReads++;
+        DevExt->TotalBytesRead += bytes;
+        if (bytes > DevExt->MaxReadSize) DevExt->MaxReadSize = bytes;
+    }
+    NvmeRingSplit9x(DevExt, tail, staged + flushSlots, deferChild ? 0 : staged);
+    return 1;
+}
+#endif
 
 int NvmeBuildReadWriteCommand(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_BLOCK Srb, IN PNVME_COMMAND Cmd, IN USHORT CommandId)
 {
@@ -1870,6 +2386,9 @@ int NvmeBuildReadWriteCommand(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_B
     ULONG numBlocks = 0;
     BOOLEAN isWrite = FALSE;
     BOOLEAN fua = FALSE;
+#ifdef NVMEWIN_W9X
+    int mapped;
+#else
     PHYSICAL_ADDRESS physAddr;
     PHYSICAL_ADDRESS physAddr2;
     ULONG length;
@@ -1880,6 +2399,7 @@ int NvmeBuildReadWriteCommand(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_B
     ULONG runLeft = 0;           // bytes of the current physical run left at currentOffset
 #ifdef NVME_PRP_MM_LOOKUP
     BOOLEAN mmLookup = FALSE;
+    BOOLEAN retryPrpList = FALSE;
 #endif
     PHYSICAL_ADDRESS runPhys;
     ULONG currentOffset;
@@ -1888,6 +2408,7 @@ int NvmeBuildReadWriteCommand(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_B
     PHYSICAL_ADDRESS prpListPhys;
     ULONG prpIndex;
     ULONG numPrpEntries;
+#endif
     PNVME_SRB_EXTENSION srbExt;
 
     // Initialize SRB extension
@@ -1917,6 +2438,9 @@ int NvmeBuildReadWriteCommand(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_B
     }
     // Validate transfer size against MDTS
     if (numBlocks > (DevExt->MaxTransferSizeBytes >> lun->BlockShift)) {
+#ifdef NVMEWIN_W9X
+        NvmeDiagRejected9x(&DevExt->SrbSizes);
+#endif
         ScsiDebugPrint(0, "RDC NVMe driver for Windows: Transfer size in blocks %u exceeds MDTS limit %u - rejecting\n",
                        numBlocks, DevExt->MaxTransferSizeBytes);
 #ifdef NVMEWIN_DBG
@@ -1977,10 +2501,8 @@ int NvmeBuildReadWriteCommand(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_B
     // length becomes a Dataset Management deallocate of its blocks. The
     // range goes in a PRP list page; the caller's buffer is not touched.
     // Without DSM the write goes to the medium and is counted.
-    if (isWrite && DevExt->TrimEnable && !DevExt->HpWriteThrough && !srbExt->HpReplayWrite && numBlocks != 0 &&
-        NvmeIsTrimPattern(DevExt, (PUCHAR)Srb->DataBuffer, numBlocks << lun->BlockShift)) {
+    if (isWrite && NvmeWriteIsTrimPattern(DevExt, Srb, numBlocks << lun->BlockShift)) {
         if (DevExt->Oncs & NVME_ONCS_DSM) {
-            PULONG range;
             UCHAR page = AllocatePrpListPage(DevExt);
 
             if (page == 0xFF) {
@@ -1988,23 +2510,7 @@ int NvmeBuildReadWriteCommand(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_B
                 return 0;               // busy: retried
             }
             srbExt->PrpListPage = page;
-            range = (PULONG)GetPrpListPageVirtual(DevExt, page);
-            range[0] = 0;                                           // context attributes
-            range[1] = numBlocks << lun->LbaShift;                  // length in namespace blocks
-            range[2] = (ULONG)((lba << lun->LbaShift) & 0xFFFFFFFF);
-            range[3] = (ULONG)((lba << lun->LbaShift) >> 32);
-            Cmd->CDW0.Fields.Opcode = NVME_CMD_DSM;
-            Cmd->CDW2 = 0;
-            Cmd->CDW3 = 0;
-            Cmd->MPTR = 0;
-            Cmd->PRP1 = GetPrpListPagePhysical(DevExt, page).QuadPart;
-            Cmd->PRP2 = 0;
-            Cmd->CDW10 = 0;                                         // one range
-            Cmd->CDW11 = NVME_DSM_DEALLOCATE;
-            Cmd->CDW12 = 0;
-            Cmd->CDW13 = 0;
-            Cmd->CDW14 = 0;
-            Cmd->CDW15 = 0;
+            NvmeBuildTrimPatternDsm(DevExt, lun, lba, numBlocks, page, Cmd);
             NvmeAddBytes(DevExt->TrimmedBytes, numBlocks << lun->BlockShift);
             return 1;
         }
@@ -2047,14 +2553,22 @@ int NvmeBuildReadWriteCommand(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_B
     }
 
 #ifdef NVMEWIN_W9X
-    // A buffer that is not dword aligned goes through the bounce buffer:
-    // a PRP entry takes dword-aligned addresses only (NVMe 1.4, 4.3), and
-    // SCSIPORT.PDR does not keep to the AlignmentMask
-    if (((ULONG_PTR)Srb->DataBuffer & 3) != 0) {
+    mapped = NvmeMapReadWrite9x(DevExt, Srb, 0, Srb->DataTransferLength,
+                               Cmd, &srbExt->PrpListPage);
+    if (mapped > 0) return mapped;
+    FreePrpListPage(DevExt, srbExt->PrpListPage);
+    srbExt->PrpListPage = 0xFF;
+    if (mapped == -2) {
         return NvmeBounce9x(DevExt, Srb, Cmd, lun, isWrite);
     }
-#endif
-
+    if (mapped < 0) {
+        NvmeFreeSrbPages(DevExt, srbExt);
+        DevExt->RejectedRequests++;
+        lun->NonTaggedInFlight = NULL;
+        ScsiError(DevExt, Srb, SRB_STATUS_INVALID_REQUEST);
+    }
+    return mapped;
+#else
     // Normal read/write path - build PRPs. Every PRP entry after the first
     // describes a page from its start, so the buffer's physical runs may
     // change only where its data crosses a page boundary (NvmePrpRun). A
@@ -2141,6 +2655,10 @@ int NvmeBuildReadWriteCommand(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_B
         prpList = (PULONGLONG)GetPrpListPageVirtual(DevExt, prpListPage);
         prpListPhys = GetPrpListPagePhysical(DevExt, prpListPage);
 
+#ifdef NVME_PRP_MM_LOOKUP
+    buildPrpList:
+        runLeft = 0;
+#endif
         // Build PRP list for remaining pages
         remainingBytes = Srb->DataTransferLength - firstPageBytes;
         currentOffset = firstPageBytes;
@@ -2185,10 +2703,10 @@ int NvmeBuildReadWriteCommand(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_B
                 runPhys = physAddr2;
                 runLeft = length > want ? length : want;
 #ifdef NVME_PRP_MM_LOOKUP
-                // The first page of the list tells whether the system-space
-                // mapping and ScsiPort's (bus) addresses agree: then the
-                // rest is looked up page by page
-                if (prpIndex == 0 && (ULONG_PTR)Srb->DataBuffer >= (ULONG_PTR)MmSystemRangeStart &&
+                // Assume DMA and physical addresses agree after checking the
+                // first and last list pages. Skip this in dump mode.
+                if (!retryPrpList && !DevExt->DumpMode && prpIndex == 0 &&
+                    (ULONG_PTR)Srb->DataBuffer >= (ULONG_PTR)MmSystemRangeStart &&
                     (LONGLONG)MmGetPhysicalAddress((PUCHAR)Srb->DataBuffer + currentOffset) == physAddr2.QuadPart) {
                     mmLookup = TRUE;
                 }
@@ -2208,6 +2726,18 @@ int NvmeBuildReadWriteCommand(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_B
             runLeft = runLeft > NVME_PAGE_SIZE ? runLeft - NVME_PAGE_SIZE : 0;
         }
 
+#ifdef NVME_PRP_MM_LOOKUP
+        if (mmLookup) {
+            length = remainingBytes;
+            physAddr2 = ScsiPortGetPhysicalAddress(DevExt, Srb,
+                (PUCHAR)Srb->DataBuffer + currentOffset, &length);
+            if (physAddr2.QuadPart != prpList[prpIndex - 1]) {
+                mmLookup = FALSE;
+                retryPrpList = TRUE;
+                goto buildPrpList;
+            }
+        }
+#endif
         numPrpEntries = prpIndex;
 
 #ifdef NVMEWIN_DBG_CMD
@@ -2222,6 +2752,7 @@ int NvmeBuildReadWriteCommand(IN PHW_DEVICE_EXTENSION DevExt, IN PSCSI_REQUEST_B
 
     // CDW10-15 already set above before TRIM check
     return 1;
+#endif
 }
 
 //
@@ -2559,6 +3090,18 @@ static BOOLEAN NvmeAllocateQueues(IN PHW_DEVICE_EXTENSION DevExt)
         DevExt->IoQueuesAllocated++;
     }
 
+#ifdef NVMEWIN_W9X
+    if (DevExt->SplitEnabled) {
+        PVOID v;
+        PHYSICAL_ADDRESS phys;
+        if (DevExt->UncachedExtensionSize - DevExt->UncachedExtensionOffset >= NVME_PORT_TRANSFER_BYTES_9X &&
+            AllocateUncachedMemory(DevExt, NVME_PORT_TRANSFER_BYTES_9X, NVME_PAGE_SIZE, &v, &phys)) {
+            DevExt->SplitBuffer = (PUCHAR)v;
+        }
+        if (DevExt->SplitBuffer == NULL && DevExt->XBounce == NULL) DevExt->SplitEnabled = FALSE;
+    }
+#endif
+
     // Calculate log2(QueueSize) and mask for both queues (must be power of 2)
     DevExt->AdminQueue.QueueSizeBits = (UCHAR)log2(DevExt->AdminQueue.QueueSize);
     DevExt->AdminQueue.QueueSizeMask = DevExt->AdminQueue.QueueSize - 1;
@@ -2890,6 +3433,20 @@ BOOLEAN NvmeInitializeController(IN PHW_DEVICE_EXTENSION DevExt)
     // Calculate doorbell stride (in bytes)
     DevExt->DoorbellStride = 4 << (((ULONG)(DevExt->ControllerCapabilities >> 32) & 0xF));
 
+#ifdef NVMEWIN_W9X
+    // Queue 0 is admin. Queue 1 can be reserved for BIOS INT 13h, so the
+    // highest driver queue ID is one past the number of wanted I/O pairs.
+    if (!NvmeBarDoorbellsFit(DevExt->ControllerRegistersLength,
+                             (ULONG)(DevExt->ControllerCapabilities >> 32) & 0xF,
+                             DevExt->IoQueuesWanted + 1)) {
+#ifdef NVMEWIN_DBG
+        ScsiDebugPrint(0, "RDC NVMe 9x: queue %u doorbells exceed BAR0 length %08X (stride %u)\n",
+                       DevExt->IoQueuesWanted + 1, DevExt->ControllerRegistersLength, DevExt->DoorbellStride);
+#endif
+        return FALSE;
+    }
+#endif
+
 #ifdef NVMEWIN_DBG
     ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeInitializeController - CAP=%08X%08X VS=%08X MQES=%u DBS=%u\n",
                    (ULONG)(DevExt->ControllerCapabilities >> 32),
@@ -3030,6 +3587,9 @@ BOOLEAN NvmeReinitialize(IN PHW_DEVICE_EXTENSION DevExt)
         DevExt->HpSetupYield = FALSE;
     }
     if (DevExt->Replaced || (!DevExt->HpTimerSetup && !NvmeRestorePciDecode(DevExt))) return FALSE;
+#if !defined(NVMEWIN_W9X)
+    NvmeMsiResync(DevExt);
+#endif
     csts = NvmeReadReg32(DevExt, NVME_REG_CSTS);
     if (csts == 0xFFFFFFFF) return FALSE;
     DevExt->Stopped = TRUE;
@@ -3070,7 +3630,13 @@ BOOLEAN NvmeReinitialize(IN PHW_DEVICE_EXTENSION DevExt)
             if (command == 0xFFFF || !(command & PCI_ENABLE_BUS_MASTER)) return FALSE;
         }
     }
+#if !defined(NVMEWIN_W9X)
+    NvmeMsiArmHeld(DevExt);
+#endif
     // The old queues have been disabled. Only now may setup reuse them.
+#ifdef NVMEWIN_W9X
+    if (DevExt->SplitActiveSrb != NULL) NvmeRetireSplit9x(DevExt, DevExt->SplitActiveSrb);
+#endif
     if (!DevExt->HpRecovering) NvmeFailIssuedRequests(DevExt, SRB_STATUS_BUS_RESET);
     DevExt->HpSetupPreviousTransfer = DevExt->MaxTransferSizeBytes;
 #ifdef NVMEWIN_W9X
@@ -3115,6 +3681,9 @@ BOOLEAN NvmeCheckState(IN PHW_DEVICE_EXTENSION DevExt)
     }
     if (csts == 0xFFFFFFFF || (DevExt->HotPlug && !DevExt->Stopped)) {
         if (DevExt->HotPlug || DevExt->HpIssued != NULL) {
+#if !defined(NVMEWIN_W9X)
+            NvmeMsiResync(DevExt);
+#endif
             if (csts != 0xFFFFFFFF) NvmeIntMask(DevExt, 0xFFFFFFFF);
             NvmeBeginRecovery(DevExt);
         }
@@ -3353,19 +3922,26 @@ BOOLEAN NvmeSetVolatileWriteCache(IN PHW_DEVICE_EXTENSION DevExt, IN BOOLEAN Ena
 //
 VOID NvmeEnableInterrupts(IN PHW_DEVICE_EXTENSION DevExt)
 {
+#ifdef NVMEWIN_W9X
+    // Fast Polling leaves both the PCI and controller masks in place.
+    if (DevExt->PollMode) return;
+#endif
 #ifdef NVMEWIN_DBG
     ScsiDebugPrint(0, "RDC NVMe driver for Windows: NvmeEnableInterrupts called\n");
 #endif
 
-    // Step 1: Enable interrupts at PCI Command Register level (clear bit 10)
-    {
-        USHORT pciCommand = ReadPciConfigWord(DevExt, PCI_COMMAND_OFFSET);
-        pciCommand &= ~PCI_INTERRUPT_DISABLE;  // Clear interrupt disable bit
-        WritePciConfigWord(DevExt, PCI_COMMAND_OFFSET, pciCommand);
-#ifdef NVMEWIN_DBG
-        ScsiDebugPrint(0, "RDC NVMe driver for Windows: Enabled interrupts at PCI level, Command=%04X\n", pciCommand);
-#endif
+#ifdef NVMEWIN_W9X
+    // Recovery runs in IOS callbacks. Verify INTx through the same
+    // identity-checked Command word write used during startup.
+    if (!NvmeIntxEnabled9x(NvmeClearIntxViaPorts9x(DevExt))) {
+        DevExt->PollWhy = POLL_WHY_INTX_OFF;
+        NvmeEnterPollMode(DevExt);
+        return;
     }
+#else
+    NvmeMsiEnable(DevExt);
+    if (DevExt->Msi.NoLine && DevExt->PollMode) return;
+#endif
 
     // Step 2: Unmask interrupts at NVMe controller level (unmask vector 0)
     NvmeIntUnmask(DevExt, 0x00000001);

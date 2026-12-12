@@ -281,7 +281,7 @@ static BOOL check_namespace_slots(HANDLE disk, DWORD expected)
 {
     struct {
         SRB_IO_CONTROL io;
-        DWORD info[42]; /* NVMENT_INFO up to and including queue counts. */
+        DWORD info[42]; /* NVMEWIN_INFO up to and including queue counts. */
     } request;
     SCSI_ADDRESS address;
     HANDLE port;
@@ -299,7 +299,7 @@ static BOOL check_namespace_slots(HANDLE disk, DWORD expected)
     for (attempt = 0; attempt < 24; attempt++) {
         for (i = 0; i < sizeof(request); i++) p[i] = 0;
         request.io.HeaderLength = sizeof(request.io);
-        for (i = 0; i < 8; i++) request.io.Signature[i] = "NVMENT  "[i];
+        for (i = 0; i < 8; i++) request.io.Signature[i] = "NVMEWIN "[i];
         request.io.Timeout = 2;
         request.io.ControlCode = 0x1000; /* QUERY_INFO */
         request.io.Length = sizeof(request.info);

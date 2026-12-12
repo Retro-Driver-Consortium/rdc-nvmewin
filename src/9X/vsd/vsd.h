@@ -30,6 +30,7 @@
 #include <drp.h>
 #include "vsd_vmm.h"
 #include "vsd_list.h"
+#include "../../nvmevsd9x.h"
 
 /* The layer's area in every IOP of a claimed DCB (section 3.4): sized
  * for VSD_MAX_XFER whatever the DCB's maximum, which section 3.3 holds
@@ -66,6 +67,22 @@ typedef struct VSD_COUNTS {
 #endif
 } VSD_COUNTS;
 
+typedef struct VSD_DIAG_IO VSD_DIAG_IO;
+
+typedef struct VSD_DIAG {
+    int Gate;
+    int Closing;
+    VSD_DIAG_OWNER Owner;
+    ULONG Sequence;
+    ULONG Ticks;
+    unsigned Outstanding;
+    ULONG Dcb;
+    ULONG Generation;
+    VSD_DIAG_IO *Request;
+    int Snapshot;
+    UCHAR Identity[NVME_DIAG_ID_SIZE];
+} VSD_DIAG;
+
 void __cdecl VsdAer(AEP *aep);
 void __cdecl VsdRequest(IOP *iop);
 void __cdecl VsdCallback(IOP *iop);
@@ -75,6 +92,9 @@ extern ILB VsdIlb;
 extern DRP VsdDrp;
 extern VSD_DDB NVMEWVSD_DDB;
 extern VSD_COUNTS VsdCounts;
+extern VSD_DIAG VsdDiag;
+extern VSD_CLAIM_ENTRY VsdDiagClaims[VSD_DIAG_CLAIMS];
+extern ULONG VsdClaimSequence;
 extern const char VsdStamp[];
 
 #endif
